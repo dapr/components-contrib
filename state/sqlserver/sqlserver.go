@@ -73,6 +73,7 @@ func New(logger logger.Logger) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:          logger,
 		migratorFactory: newMigration,
@@ -431,7 +432,7 @@ func (s *SQLServer) CleanupExpired() error {
 	return nil
 }
 
-func (s *SQLServer) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
 	if len(req.Pattern) == 0 {
 		return nil, state.ErrKeysLikeEmptyPattern
 	}
@@ -496,9 +497,10 @@ FROM %s
 
 	//nolint:gosec
 	if pageSize > 0 && uint32(len(keys)) > pageSize {
-		next := keys[pageSize]
-		resp.ContinuationToken = &next
 		keys = keys[:pageSize]
+		// The next page seeks with [Key] > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
 	}
 
 	resp.Keys = append(resp.Keys, keys...)

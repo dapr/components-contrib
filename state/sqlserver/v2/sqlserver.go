@@ -726,7 +726,7 @@ func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*
 	// Only the table name and fixed fragments are interpolated; values are bound parameters.
 	//nolint:gosec
 	query := fmt.Sprintf(
-		`SELECT %s[Key] FROM %s WHERE [Key] LIKE @pat ESCAPE '\' AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())%s ORDER BY [Key] ASC`,
+		`SELECT %sCAST([Key] AS NVARCHAR(MAX)) FROM %s WHERE [Key] LIKE @pat ESCAPE '\' AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())%s ORDER BY [Key] ASC`,
 		top, s.tableFullName(), seek)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)

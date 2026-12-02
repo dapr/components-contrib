@@ -460,7 +460,7 @@ func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*
 		take := int64(pageSize + 1)
 
 		query = fmt.Sprintf(`
-SELECT TOP (@take) [Key]
+SELECT TOP (@take) CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 
@@ -468,7 +468,7 @@ FROM %s
 	} else {
 		// No paging: return all keys (be careful on huge tables)
 		query = fmt.Sprintf(`
-SELECT [Key]
+SELECT CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 	}

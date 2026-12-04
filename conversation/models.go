@@ -46,7 +46,7 @@ const (
 	DefaultOpenRouterModel  = "openai/gpt-4o-mini" // OpenRouter model IDs carry the vendor prefix
 )
 
-// getModel returns the value of an environment variable or a default value
+// getModel resolves a model name. Precedence: environment variable, then metadata value, then default.
 func getModel(envVar, defaultValue, metadataValue string) string {
 	if value := os.Getenv(envVar); value != "" {
 		return value

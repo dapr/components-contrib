@@ -68,7 +68,7 @@ func (g *GoogleAI) Init(ctx context.Context, meta conversation.Metadata) error {
 		return err
 	}
 
-	// Resolve model via central helper (uses metadata, then env var, then default)
+	// Resolve model via central helper (uses env var, then metadata, then default)
 	model := conversation.GetGoogleAIModel(md.Model)
 	key, _ := meta.GetProperty("key")
 

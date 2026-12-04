@@ -166,46 +166,48 @@ func (r *StateStore) Delete(ctx context.Context, req *state.DeleteRequest) error
 	return nil
 }
 
-func (r *StateStore) directGet(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
-	res, err := r.client.DoRead(ctx, "GET", req.Key)
+func (r *StateStore) getCommand(req *state.GetRequest) string {
+	if req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON {
+		return "JSON.GET"
+	}
+	return "HGETALL"
+}
+
+func (r *StateStore) decodeGetResponse(command string, res any, err error) (*state.GetResponse, error) {
 	if err != nil {
 		if r.client.IsNilValueError(err) {
 			return &state.GetResponse{}, nil
 		}
 		return nil, err
 	}
-
 	if res == nil {
 		return &state.GetResponse{}, nil
 	}
 
-	s, _ := strconv.Unquote(fmt.Sprintf("%q", res))
-
-	return &state.GetResponse{
-		Data: []byte(s),
-	}, nil
+	switch command {
+	case "GET":
+		s, _ := strconv.Unquote(fmt.Sprintf("%q", res))
+		return &state.GetResponse{Data: []byte(s)}, nil
+	case "JSON.GET":
+		return r.decodeJSONResponse(res)
+	default:
+		return r.decodeHashResponse(res)
+	}
 }
 
-func (r *StateStore) getDefault(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
-	res, err := r.client.DoRead(ctx, "HGETALL", req.Key) // Prefer values with ETags
-	if err != nil {
-		if r.client.IsNilValueError(err) {
-			return &state.GetResponse{}, nil
-		}
-		return r.directGet(ctx, req) // Falls back to original get for backward compats.
-	}
-	if res == nil {
-		return &state.GetResponse{}, nil
-	}
-	vals, ok := res.([]any)
-	if !ok {
-		// we retrieved a JSON value from a non-JSON store
-		valMap := res.(map[any]any)
-		// convert valMap to []any
-		vals = make([]any, 0, len(valMap))
-		for k, v := range valMap {
+func (r *StateStore) decodeHashResponse(res any) (*state.GetResponse, error) {
+	var vals []any
+	switch reply := res.(type) {
+	case []any:
+		vals = reply
+	case map[any]any:
+		// RESP3 returns hash fields as a map.
+		vals = make([]any, 0, 2*len(reply))
+		for k, v := range reply {
 			vals = append(vals, k, v)
 		}
+	default:
+		return nil, errors.New("invalid hash result")
 	}
 	if len(vals) == 0 {
 		return &state.GetResponse{}, nil
@@ -222,26 +224,14 @@ func (r *StateStore) getDefault(ctx context.Context, req *state.GetRequest) (*st
 	}, nil
 }
 
-func (r *StateStore) getJSON(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
-	res, err := r.client.DoRead(ctx, "JSON.GET", req.Key)
-	if err != nil {
-		if r.client.IsNilValueError(err) {
-			return &state.GetResponse{}, nil
-		}
-		return nil, err
-	}
-
-	if res == nil {
-		return &state.GetResponse{}, nil
-	}
-
+func (r *StateStore) decodeJSONResponse(res any) (*state.GetResponse, error) {
 	str, ok := res.(string)
 	if !ok {
 		return nil, errors.New("invalid result")
 	}
 
 	var entry jsonEntry
-	if err = r.json.UnmarshalFromString(str, &entry); err != nil {
+	if err := r.json.UnmarshalFromString(str, &entry); err != nil {
 		return nil, err
 	}
 
@@ -264,11 +254,71 @@ func (r *StateStore) getJSON(ctx context.Context, req *state.GetRequest) (*state
 
 // Get retrieves state from redis with a key.
 func (r *StateStore) Get(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
-	if req.Metadata[daprmetadata.ContentType] == contenttype.JSONContentType && r.clientHasJSON {
-		return r.getJSON(ctx, req)
+	command := r.getCommand(req)
+	res, err := r.client.DoRead(ctx, command, req.Key)
+	if r.needsLegacyGet(command, err) {
+		command = "GET"
+		res, err = r.client.DoRead(ctx, command, req.Key)
+	}
+	return r.decodeGetResponse(command, res, err)
+}
+
+func (r *StateStore) needsLegacyGet(command string, err error) bool {
+	return command == "HGETALL" && err != nil && !r.client.IsNilValueError(err)
+}
+
+// BulkGet retrieves state for multiple keys in a Redis read pipeline.
+func (r *StateStore) BulkGet(ctx context.Context, req []state.GetRequest, _ state.BulkGetOpts) ([]state.BulkGetResponse, error) {
+	items := make([]state.BulkGetResponse, len(req))
+	if len(req) == 0 {
+		return items, nil
 	}
 
-	return r.getDefault(ctx, req)
+	commands := make([][]any, len(req))
+	for i := range req {
+		commands[i] = []any{r.getCommand(&req[i]), req[i].Key}
+	}
+	results, err := r.client.DoReadPipeline(ctx, commands)
+	if err != nil {
+		return nil, fmt.Errorf("redis bulk get failed: %w", err)
+	}
+
+	// Older stores wrote plain strings. Batch the fallback GETs for those keys.
+	var fallbackCommands [][]any
+	var fallbackIndices []int
+	for i, result := range results {
+		command := r.getCommand(&req[i])
+		if r.needsLegacyGet(command, result.Err) {
+			fallbackCommands = append(fallbackCommands, []any{"GET", req[i].Key})
+			fallbackIndices = append(fallbackIndices, i)
+			continue
+		}
+		items[i] = r.bulkGetItem(req[i].Key, command, result)
+	}
+	if len(fallbackCommands) > 0 {
+		fallbackResults, fallbackErr := r.client.DoReadPipeline(ctx, fallbackCommands)
+		if fallbackErr != nil {
+			return nil, fmt.Errorf("redis bulk get legacy values failed: %w", fallbackErr)
+		}
+		for i, result := range fallbackResults {
+			index := fallbackIndices[i]
+			items[index] = r.bulkGetItem(req[index].Key, "GET", result)
+		}
+	}
+	return items, nil
+}
+
+func (r *StateStore) bulkGetItem(key, command string, result rediscomponent.ReadResult) state.BulkGetResponse {
+	item := state.BulkGetResponse{Key: key}
+	response, err := r.decodeGetResponse(command, result.Value, result.Err)
+	if err != nil {
+		item.Error = err.Error()
+		return item
+	}
+	item.Data = response.Data
+	item.ETag = response.ETag
+	item.Metadata = response.Metadata
+	return item
 }
 
 type jsonEntry struct {

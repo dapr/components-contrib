@@ -56,7 +56,7 @@ func NewOpenAI(logger logger.Logger) conversation.Conversation {
 }
 
 func (o *OpenAI) buildClientOptions(md OpenAILangchainMetadata, headers http.Header) (string, []openai.Option, error) {
-	// Resolve model via central helper (uses metadata, then env var, then default)
+	// Resolve model via central helper (uses env var, then metadata, then default)
 	var model string
 	// we support lowercase and uppercase here
 	if strings.EqualFold(md.APIType, "azure") {

@@ -157,6 +157,10 @@ func (t *bodyFieldsTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	if err = json.Unmarshal(raw, &body); err != nil {
 		return nil, fmt.Errorf("failed to add OpenRouter fields to the request body: %w", err)
 	}
+
+	if body == nil {
+		return nil, errors.New("failed to add OpenRouter fields to the request body: the body is not a JSON object")
+	}
 	for name, value := range t.fields {
 		if _, ok := body[name]; !ok {
 			body[name] = value

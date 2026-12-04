@@ -211,15 +211,19 @@ func TestBodyFieldsTransport(t *testing.T) {
 	})
 
 	t.Run("fails on a body that is not a JSON object", func(t *testing.T) {
-		base := &recordingTransport{}
-		tr := &bodyFieldsTransport{base: base, fields: fields}
+		for _, body := range []string{`not json`, `null`, ` null `, `[]`, `"text"`, `1`} {
+			t.Run(body, func(t *testing.T) {
+				base := &recordingTransport{}
+				tr := &bodyFieldsTransport{base: base, fields: fields}
 
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://openrouter.ai/api/v1/chat/completions",
-			strings.NewReader(`not json`))
-		require.NoError(t, err)
-		err = roundTrip(tr, req)
-		require.Error(t, err)
-		assert.Nil(t, base.req)
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://openrouter.ai/api/v1/chat/completions",
+					strings.NewReader(body))
+				require.NoError(t, err)
+				require.NotPanics(t, func() { err = roundTrip(tr, req) })
+				require.ErrorContains(t, err, "failed to add OpenRouter fields to the request body")
+				assert.Nil(t, base.req, "the request must not be sent")
+			})
+		}
 	})
 }
 

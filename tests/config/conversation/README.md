@@ -12,6 +12,7 @@ This directory contains conformance tests for all conversation components, inclu
 - **huggingface** - HuggingFace models (using OpenAI compatibility layer)
 - **ollama** - Local Ollama models
 - **bedrock** - AWS Bedrock models
+- **deepseek** - DeepSeek models (using OpenAI compatibility layer)
 - **openrouter** - Models from many vendors through OpenRouter (using OpenAI compatibility layer)
 
 ## Running the Tests
@@ -129,6 +130,14 @@ export OLLAMA_ENABLED="1"
 
 Requires a local Ollama server running with the `llama3.2:latest` model available.
 
+#### DeepSeek
+
+```bash
+export DEEPSEEK_API_KEY="your_deepseek_api_key"
+```
+
+Get your API key from: <https://platform.deepseek.com/api_keys>
+
 #### OpenRouter
 
 ```bash
@@ -149,6 +158,7 @@ Each component has its own configuration file in this directory:
 - `huggingface/huggingface.yml` - HuggingFace configuration (uses OpenAI compatibility layer)
 - `ollama/ollama.yml` - Ollama configuration with llama3.2:latest
 - `bedrock/bedrock.yml` - AWS Bedrock configuration with Claude 3 Haiku
+- `deepseek/deepseek.yml` - DeepSeek configuration with deepseek-chat
 - `openrouter/openrouter.yml` - OpenRouter configuration with openai/gpt-4o-mini
 
 The configurations use cost-effective models where possible to minimize testing costs.

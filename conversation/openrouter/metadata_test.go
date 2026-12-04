@@ -28,9 +28,9 @@ import (
 	kmeta "github.com/dapr/kit/metadata"
 )
 
-func TestOpenrouterMetadataDecode(t *testing.T) {
+func TestOpenRouterMetadataDecode(t *testing.T) {
 	t.Run("all fields decode", func(t *testing.T) {
-		md := OpenrouterMetadata{}
+		md := OpenRouterMetadata{}
 		err := kmeta.DecodeMetadata(map[string]string{
 			"key":           "test-key",
 			"model":         "anthropic/claude-sonnet-4.6",
@@ -56,7 +56,7 @@ func TestOpenrouterMetadataDecode(t *testing.T) {
 	})
 
 	t.Run("absent maxTokens stays nil", func(t *testing.T) {
-		md := OpenrouterMetadata{}
+		md := OpenRouterMetadata{}
 		err := kmeta.DecodeMetadata(map[string]string{"key": "test-key"}, &md)
 		require.NoError(t, err)
 
@@ -66,20 +66,20 @@ func TestOpenrouterMetadataDecode(t *testing.T) {
 
 func TestInit(t *testing.T) {
 	t.Run("key is required", func(t *testing.T) {
-		err := NewOpenrouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{})
+		err := NewOpenRouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{})
 		require.ErrorContains(t, err, "api key is required")
 	})
 
 	t.Run("default model", func(t *testing.T) {
 		t.Setenv("OPENROUTER_MODEL", "")
-		o := NewOpenrouter(logger.NewLogger("test")).(*Openrouter)
+		o := NewOpenRouter(logger.NewLogger("test")).(*OpenRouter)
 		require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{"key": "test-key"}}}))
-		assert.Equal(t, conversation.DefaultOpenrouterModel, o.GetModel())
+		assert.Equal(t, conversation.DefaultOpenRouterModel, o.GetModel())
 	})
 
 	t.Run("model from metadata", func(t *testing.T) {
 		t.Setenv("OPENROUTER_MODEL", "")
-		o := NewOpenrouter(logger.NewLogger("test")).(*Openrouter)
+		o := NewOpenRouter(logger.NewLogger("test")).(*OpenRouter)
 		require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
 			"key":   "test-key",
 			"model": "openai/gpt-5-nano",
@@ -89,14 +89,14 @@ func TestInit(t *testing.T) {
 
 	t.Run("model from environment variable", func(t *testing.T) {
 		t.Setenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct")
-		o := NewOpenrouter(logger.NewLogger("test")).(*Openrouter)
+		o := NewOpenRouter(logger.NewLogger("test")).(*OpenRouter)
 		require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{"key": "test-key"}}}))
 		assert.Equal(t, "meta-llama/llama-3.3-70b-instruct", o.GetModel())
 	})
 }
 
 func TestGetComponentMetadata(t *testing.T) {
-	md := new(Openrouter).GetComponentMetadata()
+	md := new(OpenRouter).GetComponentMetadata()
 	for _, field := range []string{
 		"key", "model", "endpoint", "maxTokens", "headers", "appURL", "appTitle", "appCategories",
 		"fallbackModels", "providerOrder", "providerOnly", "providerIgnore", "providerSort", "allowProviderFallbacks",

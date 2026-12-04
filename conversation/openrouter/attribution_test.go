@@ -54,7 +54,7 @@ func converseOnce(t *testing.T, props map[string]string) http.Header {
 	all := map[string]string{"key": "test-key", "endpoint": srv.URL}
 	maps.Copy(all, props)
 
-	o := NewOpenrouter(logger.NewLogger("test"))
+	o := NewOpenRouter(logger.NewLogger("test"))
 	require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: all}}))
 
 	msgs := []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeHuman, "hi")}
@@ -105,7 +105,7 @@ func TestAppAttributionHeaders(t *testing.T) {
 	})
 
 	t.Run("invalid header value is rejected", func(t *testing.T) {
-		err := NewOpenrouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
+		err := NewOpenRouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
 			"key":      "test-key",
 			"appTitle": "My\nApp",
 		}}})

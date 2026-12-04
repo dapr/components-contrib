@@ -54,7 +54,7 @@ type maxPrice struct {
 // buildRoutingFields returns the top-level request fields for the model
 // fallbacks and provider routing configured in the metadata, keyed by field
 // name. It returns an empty map when none are configured.
-func buildRoutingFields(md OpenrouterMetadata) (map[string]json.RawMessage, error) {
+func buildRoutingFields(md OpenRouterMetadata) (map[string]json.RawMessage, error) {
 	fields := map[string]json.RawMessage{}
 
 	// The model is tried first and the models list after it.

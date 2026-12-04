@@ -36,7 +36,7 @@ import (
 
 func decodeRoutingFields(t *testing.T, props map[string]string) (map[string]json.RawMessage, error) {
 	t.Helper()
-	md := OpenrouterMetadata{}
+	md := OpenRouterMetadata{}
 	require.NoError(t, kmeta.DecodeMetadata(props, &md))
 	return buildRoutingFields(md)
 }
@@ -111,7 +111,7 @@ func TestBuildRoutingFields(t *testing.T) {
 	}
 
 	t.Run("Init fails on invalid routing metadata", func(t *testing.T) {
-		err := NewOpenrouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
+		err := NewOpenRouter(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
 			"key":          "test-key",
 			"providerSort": "cheapest",
 		}}})
@@ -119,7 +119,7 @@ func TestBuildRoutingFields(t *testing.T) {
 	})
 
 	t.Run("non-numeric price fails to decode", func(t *testing.T) {
-		md := OpenrouterMetadata{}
+		md := OpenRouterMetadata{}
 		require.Error(t, kmeta.DecodeMetadata(map[string]string{"maxPromptPrice": "cheap"}, &md))
 	})
 }
@@ -243,7 +243,7 @@ func TestRoutingOnTheWire(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	o := NewOpenrouter(logger.NewLogger("test"))
+	o := NewOpenRouter(logger.NewLogger("test"))
 	require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
 		"key":               "test-key",
 		"endpoint":          srv.URL,

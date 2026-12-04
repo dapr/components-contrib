@@ -95,7 +95,7 @@ func TestComponentsSetHeaders(t *testing.T) {
 			reply:        anthropicReply,
 		},
 		"openrouter": {
-			newComponent: openrouter.NewOpenrouter,
+			newComponent: openrouter.NewOpenRouter,
 			path:         "/chat/completions",
 			reply:        chatCompletionsReply,
 		},
@@ -144,7 +144,7 @@ func TestComponentsRejectInvalidHeaders(t *testing.T) {
 		"huggingface": huggingface.NewHuggingface,
 		"ollama":      ollama.NewOllama,
 		"anthropic":   anthropic.NewAnthropic,
-		"openrouter":  openrouter.NewOpenrouter,
+		"openrouter":  openrouter.NewOpenRouter,
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := newComponent(logger.NewLogger("test")).Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{

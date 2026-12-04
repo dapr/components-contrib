@@ -151,7 +151,7 @@ func loadConversationComponent(name string) conversation.Conversation {
 	case "deepseek":
 		return deepseek.NewDeepseek(testLogger)
 	case "openrouter":
-		return openrouter.NewOpenrouter(testLogger)
+		return openrouter.NewOpenRouter(testLogger)
 	default:
 		return nil
 	}

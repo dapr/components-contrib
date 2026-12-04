@@ -43,13 +43,13 @@ const (
 	headerAppCategories = "X-OpenRouter-Categories"
 )
 
-type Openrouter struct {
+type OpenRouter struct {
 	langchaingokit.LLM
 
 	logger logger.Logger
 }
 
-type OpenrouterMetadata struct {
+type OpenRouterMetadata struct {
 	conversation.LangchainMetadata `json:",inline" mapstructure:",squash"`
 
 	// AppURL is sent as the HTTP-Referer header, which OpenRouter uses to
@@ -80,8 +80,8 @@ type OpenrouterMetadata struct {
 	MaxCompletionPrice *float64 `json:"maxCompletionPrice,omitempty" mapstructure:"maxCompletionPrice"`
 }
 
-func NewOpenrouter(logger logger.Logger) conversation.Conversation {
-	o := &Openrouter{
+func NewOpenRouter(logger logger.Logger) conversation.Conversation {
+	o := &OpenRouter{
 		logger: logger,
 		LLM:    langchaingokit.New(logger),
 	}
@@ -89,8 +89,8 @@ func NewOpenrouter(logger logger.Logger) conversation.Conversation {
 	return o
 }
 
-func (o *Openrouter) Init(ctx context.Context, meta conversation.Metadata) error {
-	md := OpenrouterMetadata{}
+func (o *OpenRouter) Init(ctx context.Context, meta conversation.Metadata) error {
+	md := OpenRouterMetadata{}
 	err := kmeta.DecodeMetadata(meta.Properties, &md)
 	if err != nil {
 		return err
@@ -105,7 +105,7 @@ func (o *Openrouter) Init(ctx context.Context, meta conversation.Metadata) error
 	}
 
 	// Resolve model via central helper (uses metadata, then env var, then default)
-	model := conversation.GetOpenrouterModel(md.Model)
+	model := conversation.GetOpenRouterModel(md.Model)
 
 	headers, err := o.buildHeaders(md)
 	if err != nil {
@@ -148,7 +148,7 @@ func (o *Openrouter) Init(ctx context.Context, meta conversation.Metadata) error
 
 // buildHeaders returns the app attribution headers, overlaid with the headers
 // metadata field so that a header set there replaces the one built here.
-func (o *Openrouter) buildHeaders(md OpenrouterMetadata) (http.Header, error) {
+func (o *OpenRouter) buildHeaders(md OpenRouterMetadata) (http.Header, error) {
 	userHeaders, err := conversation.ParseHeaders(md.Headers)
 	if err != nil {
 		return nil, err
@@ -188,12 +188,12 @@ func (o *Openrouter) buildHeaders(md OpenrouterMetadata) (http.Header, error) {
 	return headers, nil
 }
 
-func (o *Openrouter) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
-	metadataStruct := OpenrouterMetadata{}
+func (o *OpenRouter) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
+	metadataStruct := OpenRouterMetadata{}
 	_ = metadata.GetMetadataInfoFromStructType(reflect.TypeOf(metadataStruct), &metadataInfo, metadata.ConversationType)
 	return
 }
 
-func (o *Openrouter) Close() error {
+func (o *OpenRouter) Close() error {
 	return nil
 }

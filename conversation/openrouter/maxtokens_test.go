@@ -52,7 +52,7 @@ func (s *captureModel) Call(_ context.Context, _ string, _ ...llms.CallOption) (
 // TestInitWiresMaxTokens guards the Init wiring: the maxTokens component
 // metadata default must reach the LLM call options.
 func TestInitWiresMaxTokens(t *testing.T) {
-	o := NewOpenrouter(logger.NewLogger("test")).(*Openrouter)
+	o := NewOpenRouter(logger.NewLogger("test")).(*OpenRouter)
 	err := o.Init(t.Context(), conversation.Metadata{
 		Base: metadata.Base{Properties: map[string]string{"key": "test-key", "maxTokens": "50"}},
 	})
@@ -99,7 +99,7 @@ func TestMaxTokensOnTheWire(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			o := NewOpenrouter(logger.NewLogger("test"))
+			o := NewOpenRouter(logger.NewLogger("test"))
 			require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: map[string]string{
 				"key":       "test-key",
 				"endpoint":  srv.URL,

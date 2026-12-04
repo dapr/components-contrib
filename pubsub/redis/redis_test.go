@@ -376,6 +376,10 @@ func (s *stubRedisClient) DoRead(context.Context, ...interface{}) (interface{}, 
 	return nil, nil
 }
 
+func (s *stubRedisClient) DoReadPipeline(context.Context, [][]any) ([]commonredis.ReadResult, error) {
+	return nil, nil
+}
+
 func (s *stubRedisClient) DoWrite(context.Context, ...interface{}) error {
 	return nil
 }

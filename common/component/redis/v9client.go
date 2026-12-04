@@ -81,6 +81,22 @@ func (c v9Client) Del(ctx context.Context, keys ...string) error {
 	return nil
 }
 
+func (c v9Client) DoReadPipeline(ctx context.Context, commands [][]any) ([]ReadResult, error) {
+	if c.readTimeout > 0 {
+		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		defer cancel()
+		ctx = timeoutCtx
+	}
+
+	pipe := c.client.Pipeline()
+	cmds := make([]*v9.Cmd, len(commands))
+	for i, args := range commands {
+		cmds[i] = pipe.Do(ctx, args...)
+	}
+	_, err := pipe.Exec(ctx)
+	return readPipelineResults(cmds, err)
+}
+
 func (c v9Client) ConfigurationSubscribe(ctx context.Context, args *ConfigurationSubscribeArgs) {
 	// enable notify-keyspace-events by redis Set command
 	// only subscribe to generic and string keyspace events

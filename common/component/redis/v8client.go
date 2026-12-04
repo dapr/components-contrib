@@ -73,6 +73,22 @@ func (c v8Client) DoRead(ctx context.Context, args ...interface{}) (interface{},
 	return c.client.Do(ctx, args...).Result()
 }
 
+func (c v8Client) DoReadPipeline(ctx context.Context, commands [][]any) ([]ReadResult, error) {
+	if c.readTimeout > 0 {
+		timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(c.readTimeout))
+		defer cancel()
+		ctx = timeoutCtx
+	}
+
+	pipe := c.client.Pipeline()
+	cmds := make([]*v8.Cmd, len(commands))
+	for i, args := range commands {
+		cmds[i] = pipe.Do(ctx, args...)
+	}
+	_, err := pipe.Exec(ctx)
+	return readPipelineResults(cmds, err)
+}
+
 func (c v8Client) ConfigurationSubscribe(ctx context.Context, args *ConfigurationSubscribeArgs) {
 	// enable notify-keyspace-events by redis Set command
 	// only subscribe to generic and string keyspace events

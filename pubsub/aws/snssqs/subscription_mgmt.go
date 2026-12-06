@@ -127,10 +127,8 @@ func (sm *SubscriptionManager) queueConsumerController(queueConsumerCbk func(con
 					deleted = true
 					return oldValue, true
 				})
-				// for idempotency, we check the size of the map after the delete operation, as we might have already deleted the subscription
-				afterDelete := sm.topicsHandlers.Size()
 				// if before we've removed this subscription we had one (last) subscription, this signals us to stop sqs consumption
-				if deleted && current == 1 && afterDelete == 0 {
+				if deleted && current == 1 {
 					sm.logger.Info("Last subscription removed. no more handlers are mapped to topics. stopping SQS consumption")
 					sm.consumeCancelFunc()
 				}
@@ -160,14 +158,17 @@ func (sm *SubscriptionManager) Subscribe(topicHandler *SubscriptionTopicHandler)
 func (sm *SubscriptionManager) createSubscribeListener(topicHandler *SubscriptionTopicHandler) {
 	sm.logger.Debug("Creating a subscribe listener for topic: ", topicHandler.topic)
 
-	sm.topicsChangeCh <- changeSubscriptionTopicHandler{Subscribe, topicHandler}
-	closeCh := make(chan struct{})
-	// the unsubscriber is expected to be terminated by the dapr runtime as it cancels the context upon unsubscribe
-	go sm.createUnsubscribeListener(topicHandler, closeCh)
-	// if the SubscriptinoManager is being closed and somehow the dapr runtime did not call unsubscribe, we close the control
-	// channel here to terminate the unsubscriber and return
-	defer close(closeCh)
-	<-sm.closeCh
+	// if Close ran while this subscription was in progress, the controller may already have exited with an
+	// empty handlers map, and nothing would ever receive this event. abort instead of blocking forever.
+	select {
+	case sm.topicsChangeCh <- changeSubscriptionTopicHandler{Subscribe, topicHandler}:
+	case <-sm.controllerDoneCh:
+		sm.logger.Debugf("Skipping subscribe for topic %s: controller stopped", topicHandler.topic)
+		return
+	}
+	// wait in this goroutine until the dapr runtime cancels the subscription's context, or the
+	// SubscriptionManager is closed, then unsubscribe. Close waits for this to finish.
+	sm.createUnsubscribeListener(topicHandler, sm.closeCh)
 }
 
 // topicHandler.ctx is a context provided by daprd per subscription. unrelated to the consuming sm.baseCtx
@@ -196,7 +197,7 @@ func (sm *SubscriptionManager) unsubscribe(topicHandler *SubscriptionTopicHandle
 	select {
 	case sm.topicsChangeCh <- changeSubscriptionTopicHandler{Unsubscribe, topicHandler}:
 	case <-sm.controllerDoneCh:
-	    sm.logger.Debugf("Skipping unsubscribe for topic %s: controller stopped", topicHandler.topic)
+		sm.logger.Debugf("Skipping unsubscribe for topic %s: controller stopped", topicHandler.topic)
 	}
 }
 

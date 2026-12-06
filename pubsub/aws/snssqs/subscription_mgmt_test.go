@@ -310,3 +310,90 @@ func Test_Unsubscribe_StaleHandlerAfterControllerExit_DoesNotBlock(t *testing.T)
 		t.Fatal("stale unsubscribe blocked forever after the controller exited")
 	}
 }
+
+// Reproduces dapr/dapr#10766 through the real context-cancellation path: H1's context is cancelled
+// only after H2 has replaced it for the same topic. Unlike the tests above, H1's unsubscribe goes
+// through createUnsubscribeListener, so this fails if that path re-resolves the handler by topic name.
+func Test_Unsubscribe_CanceledStaleContextKeepsNewerHandler(t *testing.T) {
+	t.Parallel()
+	sm, _ := newTestSubscriptionManager(t)
+
+	h1, cancel := newCancelableTestHandler("T")
+	sm.Subscribe(h1)
+	waitForHandler(t, sm, "T", h1)
+
+	h2 := newTestHandler("T")
+	sm.Subscribe(h2)
+	waitForHandler(t, sm, "T", h2)
+
+	cancel()
+	// returns after the controller has received H1's unsubscribe event
+	sm.createUnsubscribeListener(h1, make(chan struct{}))
+	drainChangeQueue(t, sm)
+
+	got, ok := sm.GetSubscriptionTopicHandler("T")
+	require.True(t, ok)
+	require.Same(t, h2, got)
+}
+
+// Once daprd cancels a subscription's context, its listener goroutine must exit instead of staying
+// parked (and holding its handler) until the component is closed.
+func Test_Subscribe_ListenerExitsOnContextCancellation(t *testing.T) {
+	t.Parallel()
+	sm, _ := newTestSubscriptionManager(t)
+
+	h1, cancel := newCancelableTestHandler("T")
+	sm.Subscribe(h1)
+	waitForHandler(t, sm, "T", h1)
+
+	cancel()
+	waitForHandlerAbsent(t, sm, "T")
+
+	done := make(chan struct{})
+	go func() {
+		sm.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscription listener goroutine did not exit after its context was cancelled")
+	}
+}
+
+// snssqs.Subscribe checks for closure before its AWS calls and only then calls
+// SubscriptionManager.Subscribe. If Close runs in between with an empty handler map, the controller
+// exits before the Subscribe event is sent. That send must abort rather than block forever, and
+// waiting for the manager's listeners must still return.
+func Test_Subscribe_AfterControllerExit_DoesNotBlock(t *testing.T) {
+	t.Parallel()
+	// built manually instead of via newTestSubscriptionManager, as this test calls Close itself
+	sm := NewSubscriptionMgmt(logger.NewLogger("test")).(*SubscriptionManager)
+	stub := &consumerStub{}
+	sm.Init(nil, nil, stub.run)
+
+	sm.Close()
+	select {
+	case <-sm.controllerDoneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("controller did not exit after Close with an empty handler map")
+	}
+
+	h1 := newTestHandler("T")
+	sm.Subscribe(h1)
+
+	done := make(chan struct{})
+	go func() {
+		sm.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscribe blocked forever after the controller exited")
+	}
+
+	_, ok := sm.GetSubscriptionTopicHandler("T")
+	require.False(t, ok, "a subscription started after the controller exited must not be registered")
+	require.Equal(t, 0, stub.callCount(), "the poller must not start after the controller exited")
+}

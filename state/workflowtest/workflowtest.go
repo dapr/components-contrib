@@ -18,6 +18,7 @@ package workflowtest
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -504,6 +505,35 @@ func Run(t *testing.T, s Store) {
 		// With attributes again, it is listed with them.
 		save(t, s, scope, instance{key: in.key, status: completed, created: at(2), completed: at(3)})
 		assert.Equal(t, []string{in.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{completed}}, nil))
+	})
+
+	// The stores clamp a bound outside the range of int64 nanoseconds to its
+	// ends. A row next to an end still compares with such a bound as the times
+	// do: [from, to).
+	t.Run("bounds past the ends of the time range", func(t *testing.T) {
+		scope, prefix := newScope()
+		low := instance{key: prefix + "low||metadata", status: completed, created: ptr.Of(time.Unix(0, math.MinInt64+1).UTC()), completed: ptr.Of(time.Unix(0, math.MinInt64+1).UTC())}
+		high := instance{key: prefix + "high||metadata", status: completed, created: ptr.Of(time.Unix(0, math.MaxInt64-1).UTC()), completed: ptr.Of(time.Unix(0, math.MaxInt64-1).UTC())}
+		save(t, s, scope, low)
+		save(t, s, scope, high)
+		past := ptr.Of(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC))
+		future := ptr.Of(time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC))
+		for _, tc := range []struct {
+			req  state.ListWorkflowsRequest
+			want []string
+		}{
+			{state.ListWorkflowsRequest{CreatedFrom: past}, []string{low.key, high.key}},
+			{state.ListWorkflowsRequest{CreatedTo: future}, []string{low.key, high.key}},
+			{state.ListWorkflowsRequest{CreatedFrom: future}, []string{}},
+			{state.ListWorkflowsRequest{CreatedTo: past}, []string{}},
+			{state.ListWorkflowsRequest{CompletedFrom: past}, []string{low.key, high.key}},
+			{state.ListWorkflowsRequest{CompletedTo: future}, []string{low.key, high.key}},
+			{state.ListWorkflowsRequest{CompletedFrom: future}, []string{}},
+			{state.ListWorkflowsRequest{CompletedTo: past}, []string{}},
+		} {
+			tc.req.Scope = scope
+			assert.Equal(t, tc.want, walk(t, s, tc.req, nil), "%+v", tc.req)
+		}
 	})
 
 	t.Run("invalid requests", func(t *testing.T) {

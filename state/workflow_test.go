@@ -27,6 +27,8 @@ func TestParseWorkflowAttributes(t *testing.T) {
 	const key = scope + "wf1||metadata"
 	created := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
 	completed := created.Add(time.Hour)
+	nearMin := time.Unix(0, math.MinInt64+1).UTC()
+	nearMax := time.Unix(0, math.MaxInt64-1).UTC()
 
 	tests := map[string]struct {
 		key  string
@@ -76,6 +78,24 @@ func TestParseWorkflowAttributes(t *testing.T) {
 		"completed time after 2262": {
 			key: key,
 			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCompletedAt: "3000-01-01T00:00:00Z"},
+		},
+		"created time at the lower end": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCreatedAt: time.Unix(0, math.MinInt64).UTC().Format(time.RFC3339Nano)},
+		},
+		"completed time at the upper end": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCompletedAt: time.Unix(0, math.MaxInt64).UTC().Format(time.RFC3339Nano)},
+		},
+		"times next to the ends": {
+			key: key,
+			md: map[string]string{
+				WorkflowMetadataScope:       scope,
+				WorkflowMetadataStatus:      "1",
+				WorkflowMetadataCreatedAt:   nearMin.Format(time.RFC3339Nano),
+				WorkflowMetadataCompletedAt: nearMax.Format(time.RFC3339Nano),
+			},
+			want: &WorkflowAttributes{Scope: scope, Status: 1, CreatedAt: &nearMin, CompletedAt: &nearMax},
 		},
 		"malformed completed time": {
 			key: key,

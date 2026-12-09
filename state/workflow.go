@@ -149,10 +149,12 @@ func parseWorkflowTime(md map[string]string, key string) (*time.Time, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", key, err)
 	}
-	// The stores keep the times as int64 nanoseconds (WorkflowUnixNanos), so
-	// a time outside that range would compare wrong.
-	if t.Before(minWorkflowTime) || t.After(maxWorkflowTime) {
-		return nil, fmt.Errorf("invalid %s: %s is outside the range of int64 nanoseconds", key, v)
+	// The stores keep the times as int64 nanoseconds (WorkflowUnixNanos), and
+	// clamp a bound of a request outside that range to its ends. A time of a
+	// row is strictly inside the range, so it never equals a clamped bound and
+	// compares with it as the times do.
+	if !t.After(minWorkflowTime) || !t.Before(maxWorkflowTime) {
+		return nil, fmt.Errorf("invalid %s: %s is not inside the range of int64 nanoseconds", key, v)
 	}
 	return &t, nil
 }
@@ -263,7 +265,8 @@ func (r *ListWorkflowsRequest) SortedStatuses() []int32 {
 // that keeps the times as numbers: they compare exactly, unlike a time column
 // of microseconds. A time outside the range of int64 nanoseconds (before 1678
 // or after 2262) is clamped to the range, so a far bound of a request keeps
-// its meaning. ParseWorkflowAttributes rejects such a time in a row.
+// its meaning. ParseWorkflowAttributes rejects such a time in a row, and the
+// two ends themselves.
 func WorkflowUnixNanos(t time.Time) int64 {
 	switch {
 	case t.Before(minWorkflowTime):

@@ -51,8 +51,10 @@ func (p *PostgreSQL) workflowEntryLimit(ctx context.Context) int {
 // key) for a request with a time bound, (scope, status, key) for a request
 // with statuses only, and (scope, key) for a request without either. Each
 // query reads the index in its order, one status at a time in the status
-// order, so it stops after the page: its cost is the page, not the rows of
-// the status or of the time range. It looks up each row in the state table to
+// order, and stops after the page. A request with a time bound and statuses
+// reads the index entries of the time range until the page is full: the
+// status is an INCLUDE column of the time indexes, so the entries of other
+// statuses are skipped in the index. It looks up each row in the state table to
 // skip expired rows. The lookup is LATERAL with a LIMIT so that the plan is a
 // nested loop: a plain join can become a merge join that reads the state
 // table from its start, so a deep page would cost its depth.

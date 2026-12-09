@@ -101,11 +101,11 @@ func (m *MongoDB) ensureWorkflowIndex() {
 			Options: options.Index().SetName(wfKeyIndexName).SetPartialFilterExpression(partial),
 		},
 		{
-			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfCreated, Value: 1}, {Key: id, Value: 1}},
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfCreated, Value: 1}, {Key: id, Value: 1}, {Key: wfStatus, Value: 1}},
 			Options: options.Index().SetName(wfCreatedIndexName).SetPartialFilterExpression(partial),
 		},
 		{
-			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfCompleted, Value: 1}, {Key: id, Value: 1}},
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfCompleted, Value: 1}, {Key: id, Value: 1}, {Key: wfStatus, Value: 1}},
 			Options: options.Index().SetName(wfCompletedIndexName).SetPartialFilterExpression(partialCompleted),
 		},
 	}
@@ -152,7 +152,7 @@ func (m *MongoDB) stopWorkflowIndex() {
 // ListWorkflows is missing: someone dropped it. The query fails with
 // BadValue (2) about the hint, or with QueryPlanKilled (175) when the index
 // is dropped while the cursor is open. It asks for a new build, and
-// the caller lists in another way until it exists.
+// the caller tries again later.
 func (m *MongoDB) workflowIndexMissing(err error) bool {
 	var se mongo.ServerError
 	if !errors.As(err, &se) {
@@ -198,11 +198,15 @@ func (r workflowRow) position(order state.WorkflowOrder) state.WorkflowPosition 
 }
 
 // ListWorkflows implements state.WorkflowLister on the indexes
-// (_wf.scope, _wf.created, _id) and (_wf.scope, _wf.completed, _id) for a
-// request with a time bound, (_wf.scope, _wf.status, _id) for a request with
-// statuses only, and (_wf.scope, _id) for a request without either. Each
-// query reads the index in its order, one status at a time in the status
-// order, so it stops after the page.
+// (_wf.scope, _wf.created, _id, _wf.status) and
+// (_wf.scope, _wf.completed, _id, _wf.status) for a request with a time
+// bound, (_wf.scope, _wf.status, _id) for a request with statuses only, and
+// (_wf.scope, _id) for a request without either. Each query reads the index
+// in its order, one status at a time in the status order, and stops after
+// the page. A request with a time bound and statuses reads the index entries
+// of the time range until the page is full: the status is the last key of
+// the time indexes, so the entries of other statuses are skipped in the
+// index, without reading their documents.
 func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err

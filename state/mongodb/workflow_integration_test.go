@@ -138,8 +138,12 @@ func TestWorkflowIndexBuildIntegration(t *testing.T) {
 	t.Run("not built until the first list", func(t *testing.T) {
 		s := newTestStore(t, conn, testCollection())
 		var builds atomic.Int32
+		// The build waits until both lists below have run, so they both
+		// find the indexes missing.
+		listed := make(chan struct{})
 		s.wfIndexCreate = func(ctx context.Context, models []mongo.IndexModel) error {
 			builds.Add(1)
+			<-listed
 			_, err := s.collection.Indexes().CreateMany(ctx, models)
 			return err
 		}
@@ -155,6 +159,7 @@ func TestWorkflowIndexBuildIntegration(t *testing.T) {
 			_, err := s.ListWorkflows(t.Context(), req)
 			require.ErrorIs(t, err, state.ErrWorkflowListNotReady)
 		}
+		close(listed)
 		waitReady(t, s)
 		assert.Equal(t, int32(1), builds.Load())
 		assert.Subset(t, indexNames(t, s), listIndexNames)

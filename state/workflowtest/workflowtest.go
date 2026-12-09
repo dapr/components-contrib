@@ -336,12 +336,14 @@ func Run(t *testing.T, s Store) {
 		scope, prefix := newScope()
 		in := instance{key: prefix + "a||metadata", status: running, created: at(1)}
 		save(t, s, scope, in)
+		// The second operation fails: a wrong ETag on a row that exists.
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: in.key + "-history", Value: []byte("h")}))
 		changed := in
 		changed.status = completed
 		err := s.Multi(t.Context(), &state.TransactionalStateRequest{
 			Operations: []state.TransactionalStateOperation{
 				state.SetRequest{Key: in.key, Value: []byte("m2"), Metadata: metadataOf(scope, changed)},
-				state.SetRequest{Key: in.key + "-history", Value: []byte("h"), ETag: ptr.Of(uuid.NewString())},
+				state.SetRequest{Key: in.key + "-history", Value: []byte("h2"), ETag: ptr.Of(uuid.NewString())},
 			},
 		})
 		require.Error(t, err)

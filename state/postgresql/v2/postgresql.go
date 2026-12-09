@@ -479,7 +479,8 @@ WHERE
 	}
 
 	// The workflow attributes are written in the same statement as the row,
-	// so a single set is atomic too. A set without attributes runs the state
+	// so a single set is atomic too. The RETURNING of w is for CockroachDB,
+	// which rejects a WITH clause that returns no columns. A set without attributes runs the state
 	// query alone and leaves those of the row. The statement returns the rows
 	// the state query wrote, so RowsAffected counts them.
 	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
@@ -498,7 +499,8 @@ ON CONFLICT (key) DO UPDATE SET
   scope = EXCLUDED.scope,
   status = EXCLUDED.status,
   created_at = EXCLUDED.created_at,
-  completed_at = EXCLUDED.completed_at)
+  completed_at = EXCLUDED.completed_at
+RETURNING key)
 SELECT key FROM s`
 		params = append(params, wf.Scope, wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
 	}

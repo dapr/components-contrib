@@ -27,7 +27,7 @@ components:
       # This component requires etags to be numeric
       badEtag: "9999999"
   - component: mongodb
-    operations: [ "transaction", "etag", "first-write", "query", "ttl", "actorStateStore", "keyslike" ]
+    operations: [ "transaction", "etag", "first-write", "query", "ttl", "actorStateStore", "keyslike", "workflowList" ]
   - component: memcached
     operations: [ "ttl" ]
   - component: azure.cosmosdb
@@ -74,12 +74,12 @@ components:
       # This component requires etags to be numeric
       badEtag: "1"
   - component: postgresql.v2.docker
-    operations: [ "transaction", "etag", "first-write", "ttl", "actorStateStore", "keyslike" ]
+    operations: [ "transaction", "etag", "first-write", "ttl", "actorStateStore", "keyslike", "workflowList" ]
     config:
       # This component requires etags to be UUIDs
       badEtag: "e9b9e142-74b1-4a2e-8e90-3f4ffeea2e70"
   - component: postgresql.v2.azure
-    operations: [ "transaction", "etag", "first-write", "ttl", "actorStateStore", "keyslike" ]
+    operations: [ "transaction", "etag", "first-write", "ttl", "actorStateStore", "keyslike", "workflowList" ]
     config:
       # This component requires etags to be UUIDs
       badEtag: "e9b9e142-74b1-4a2e-8e90-3f4ffeea2e70"
@@ -119,7 +119,7 @@ components:
   - component: rethinkdb
     operations: []
   - component: in-memory
-    operations: [ "transaction", "etag",  "first-write", "ttl", "delete-with-prefix", "actorStateStore", "keyslike" ]
+    operations: [ "transaction", "etag",  "first-write", "ttl", "delete-with-prefix", "actorStateStore", "keyslike", "workflowList" ]
   - component: aws.dynamodb.docker
     # In the Docker variant, we do not set ttlAttributeName in the metadata, so TTLs are not enabled
     operations: [ "transaction", "etag", "first-write" ]

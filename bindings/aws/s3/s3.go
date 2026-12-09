@@ -184,7 +184,7 @@ func (s *AWSS3) Init(ctx context.Context, metadata bindings.Metadata) error {
 		client := &http.Client{Transport: customTransport}
 		awsCfg, err = awsCommon.NewConfig(ctx, configOpts, awsCommon.WithHTTPClient(client))
 		if err == nil {
-			s.logger.Infof("aws s3: you are using 'insecureSSL' to skip server config verify which is unsafe!")
+			s.logger.Infof("aws s3: you are using 'insecureSSL'/'insecureTLS' to skip server config verify which is unsafe!")
 		}
 	} else {
 		awsCfg, err = awsCommon.NewConfig(ctx, configOpts)

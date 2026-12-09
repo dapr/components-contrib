@@ -1,0 +1,209 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package postgresql
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dapr/components-contrib/state"
+)
+
+// defaultBlockSize is the page size of a default PostgreSQL build.
+const defaultBlockSize = 8192
+
+// workflowEntryLimit returns the most bytes of scope and key of a row with
+// workflow attributes. A B-tree entry holds at most about a third of a page
+// (2704 bytes on the default 8 KB pages); a quarter of the page leaves room
+// for the rest of the entry. A database that does not report its block size
+// (CockroachDB has no block_size setting) gets the limit of the default one.
+func (p *PostgreSQL) workflowEntryLimit(ctx context.Context) int {
+	ctx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
+	defer cancel()
+	var blockSize string
+	if err := p.db.QueryRow(ctx, "SHOW block_size").Scan(&blockSize); err != nil {
+		p.logger.Warnf("Failed to read the block size, using %d: %v", defaultBlockSize, err)
+		return defaultBlockSize / 4
+	}
+	n, err := strconv.Atoi(blockSize)
+	if err != nil || n <= 0 {
+		p.logger.Warnf("Invalid block size %q, using %d", blockSize, defaultBlockSize)
+		return defaultBlockSize / 4
+	}
+	return n / 4
+}
+
+// ListWorkflows implements state.WorkflowLister on the indexes of the
+// workflow index table: (scope, created_at, key) and (scope, completed_at,
+// key) for a request with a time bound, (scope, status, key) for a request
+// with statuses only, and (scope, key) for a request without either. Each
+// query reads the index in its order, one status at a time in the status
+// order, so it stops after the page: its cost is the page, not the rows of
+// the status or of the time range. It looks up each row in the state table to
+// skip expired rows. The lookup is LATERAL with a LIMIT so that the plan is a
+// nested loop: a plain join can become a merge join that reads the state
+// table from its start, so a deep page would cost its depth.
+func (p *PostgreSQL) ListWorkflows(ctx context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	order := req.Order()
+	var after *state.WorkflowPosition
+	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
+		var err error
+		if after, err = order.ParseToken(*req.ContinuationToken); err != nil {
+			return nil, err
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
+	defer cancel()
+
+	// want is one more row than the page: a row past the page means that
+	// more rows follow.
+	want := 0
+	if req.PageSize > 0 {
+		want = int(req.PageSize) + 1
+	}
+	var (
+		rows     []state.WorkflowPosition
+		statuses []int32
+	)
+	if order == state.WorkflowOrderStatus {
+		statuses = req.SortedStatuses()
+	} else {
+		got, err := p.listWorkflowRows(ctx, req, order, nil, after, want)
+		if err != nil {
+			return nil, err
+		}
+		rows = got
+	}
+	for _, st := range statuses {
+		if after != nil && int64(st) < after.N {
+			continue
+		}
+		from := after
+		if from != nil && int64(st) != from.N {
+			from = nil
+		}
+		got, err := p.listWorkflowRows(ctx, req, order, &st, from, want-len(rows))
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, got...)
+		if want > 0 && len(rows) >= want {
+			break
+		}
+	}
+
+	resp := &state.ListWorkflowsResponse{Keys: make([]string, 0, len(rows))}
+	if req.PageSize > 0 && len(rows) > int(req.PageSize) {
+		rows = rows[:req.PageSize]
+		tok := order.Token(rows[len(rows)-1])
+		resp.ContinuationToken = &tok
+	}
+	for _, r := range rows {
+		resp.Keys = append(resp.Keys, r.Key)
+	}
+	return resp, nil
+}
+
+// listWorkflowRows reads up to limit rows (0: no limit) after the position
+// after, in order. In the status order it reads the rows of status, in key
+// order, on the index (scope, status, key). In a time order it reads the rows
+// of the time range in (time, key) order, on the index of the time, and the
+// statuses of req filter them. In the key order it reads on the index
+// (scope, key).
+func (p *PostgreSQL) listWorkflowRows(ctx context.Context, req *state.ListWorkflowsRequest, order state.WorkflowOrder, status *int32, after *state.WorkflowPosition, limit int) ([]state.WorkflowPosition, error) {
+	where := []string{"w.scope = $1"}
+	args := []any{req.Scope}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	// n is the column of the number of the position.
+	n := "0::bigint"
+	switch order {
+	case state.WorkflowOrderStatus:
+		n = "w.status::bigint"
+		where = append(where, "w.status = "+arg(*status)+"::integer")
+	case state.WorkflowOrderCreated:
+		n = "w.created_at"
+	case state.WorkflowOrderCompleted:
+		n = "w.completed_at"
+	}
+	if order == state.WorkflowOrderCreated || order == state.WorkflowOrderCompleted {
+		if len(req.Statuses) > 0 {
+			where = append(where, "w.status = ANY("+arg(req.Statuses)+"::integer[])")
+		}
+		if after != nil {
+			where = append(where, "("+n+", w.key) > ("+arg(after.N)+"::bigint, "+arg(after.Key)+"::text)")
+		}
+	} else if after != nil {
+		where = append(where, "w.key > "+arg(after.Key)+"::text")
+	}
+	if req.CreatedFrom != nil {
+		where = append(where, "w.created_at >= "+arg(state.WorkflowUnixNanos(*req.CreatedFrom))+"::bigint")
+	}
+	if req.CreatedTo != nil {
+		where = append(where, "w.created_at < "+arg(state.WorkflowUnixNanos(*req.CreatedTo))+"::bigint")
+	}
+	if req.CompletedFrom != nil {
+		where = append(where, "w.completed_at >= "+arg(state.WorkflowUnixNanos(*req.CompletedFrom))+"::bigint")
+	}
+	if req.CompletedTo != nil {
+		where = append(where, "w.completed_at < "+arg(state.WorkflowUnixNanos(*req.CompletedTo))+"::bigint")
+	}
+	orderBy := "w.key"
+	if order == state.WorkflowOrderCreated || order == state.WorkflowOrderCompleted {
+		orderBy = n + ", w.key"
+	}
+	query := `SELECT ` + n + `, w.key
+FROM ` + p.metadata.TableName(pgTableWorkflowIndex) + ` w
+JOIN LATERAL (
+  SELECT 1 FROM ` + p.metadata.TableName(pgTableState) + ` s
+  WHERE s.key = w.key AND (s.expires_at IS NULL OR s.expires_at > now())
+  LIMIT 1
+) s ON true
+WHERE ` + strings.Join(where, " AND ") + `
+ORDER BY ` + orderBy
+	if limit > 0 {
+		query += " LIMIT " + arg(int64(limit))
+	}
+
+	rows, err := p.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []state.WorkflowPosition
+	for rows.Next() {
+		var r state.WorkflowPosition
+		if err = rows.Scan(&r.N, &r.Key); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func workflowNanos(t *time.Time) *int64 {
+	if t == nil {
+		return nil
+	}
+	n := state.WorkflowUnixNanos(*t)
+	return &n
+}

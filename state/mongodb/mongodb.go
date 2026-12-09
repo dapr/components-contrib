@@ -24,6 +24,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dapr/components-contrib/contenttype"
@@ -90,6 +92,19 @@ type MongoDB struct {
 	logger        logger.Logger
 	isReplicaSet  bool
 	deleteWithNow bool
+
+	// wfIndexReady is set once the indexes of ListWorkflows exist.
+	wfIndexReady   atomic.Bool
+	wfIndexRebuild chan struct{}
+	// wfIndexMu guards the start of the index build and Close.
+	wfIndexMu      sync.Mutex
+	wfIndexStarted bool
+	wfIndexClosed  bool
+	wfIndexCancel  context.CancelFunc
+	wfIndexDone    chan struct{}
+	// Tests replace the build and its retry wait.
+	wfIndexCreate    func(ctx context.Context, models []mongo.IndexModel) error
+	wfIndexRetryWait time.Duration
 }
 
 type mongoDBMetadata struct {
@@ -189,6 +204,8 @@ func (m *MongoDB) Init(ctx context.Context, metadata state.Metadata) (err error)
 		m.logger.Info("Connected to MongoDB without a replica set. Transactions are not available, and the component cannot be used as actor state store.")
 	}
 
+	m.wfIndexRebuild = make(chan struct{}, 1)
+
 	return nil
 }
 
@@ -253,12 +270,20 @@ func (m *MongoDB) setInternal(ctx context.Context, req *state.SetRequest) error 
 		return err
 	}
 
-	update := make(mongo.Pipeline, 2)
-	update[0] = bson.D{{Key: "$set", Value: bson.D{
+	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
+	set := bson.D{
 		{Key: id, Value: req.Key},
 		{Key: value, Value: v},
 		{Key: etag, Value: etagV.String()},
-	}}}
+	}
+	// In the same document, so in the same write as the value. A set without
+	// attributes leaves those of the document.
+	if wf != nil {
+		set = append(set, bson.E{Key: wfField, Value: workflowDoc(wf)})
+	}
+
+	update := make(mongo.Pipeline, 2)
+	update[0] = bson.D{{Key: "$set", Value: set}}
 
 	if reqTTL != nil {
 		update[1] = primitive.D{{
@@ -766,6 +791,7 @@ func (m *MongoDB) GetComponentMetadata() (metadataInfo metadata.MetadataMap) {
 
 // Close connection to the database.
 func (m *MongoDB) Close() error {
+	m.stopWorkflowIndex()
 	if m.client == nil {
 		return nil
 	}

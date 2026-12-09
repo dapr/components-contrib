@@ -143,7 +143,11 @@ func TestWorkflowIndexBuildIntegration(t *testing.T) {
 		listed := make(chan struct{})
 		s.wfIndexCreate = func(ctx context.Context, models []mongo.IndexModel) error {
 			builds.Add(1)
-			<-listed
+			select {
+			case <-listed:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			_, err := s.collection.Indexes().CreateMany(ctx, models)
 			return err
 		}

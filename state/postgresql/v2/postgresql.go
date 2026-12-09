@@ -339,8 +339,22 @@ WHERE r.key = t.key
 		// microseconds, and a bound inside a microsecond would compare wrong.
 		func(ctx context.Context) error {
 			wfTable := p.metadata.TableName(pgTableWorkflowIndex)
+			// The statements below run in one Exec, which PostgreSQL runs
+			// as one transaction. The level is recorded after it, apart, so
+			// a crash in between runs this again: a table that exists
+			// already has its indexes, and creating them again would add a
+			// second set (they have no names).
+			var exists bool
+			err := p.db.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", wfTable).Scan(&exists)
+			if err != nil {
+				return fmt.Errorf("failed to check for the workflow index table: '%s', %w", wfTable, err)
+			}
+			if exists {
+				p.logger.Infof("Workflow index table '%s' exists already", wfTable)
+				return nil
+			}
 			p.logger.Infof("Creating workflow index table: '%s'", wfTable)
-			_, err := p.db.Exec(ctx, fmt.Sprintf(`
+			_, err = p.db.Exec(ctx, fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS %[1]s (
   key text NOT NULL PRIMARY KEY REFERENCES %[2]s (key) ON DELETE CASCADE,
   scope text NOT NULL,

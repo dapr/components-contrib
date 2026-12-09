@@ -63,7 +63,10 @@ func TestWorkflowListerIntegration(t *testing.T) {
 
 	// The list hides an attribute row whose state row is gone, so the
 	// contract cannot see a broken cascade. Check the table: the deletes and
-	// the TTL cleanup (run now) leave no attribute row behind.
+	// the TTL cleanup (run now) leave no attribute row behind. The cleanup
+	// skips a run when the last one was recent, so the test clears its time.
+	_, err = s.db.Exec(t.Context(), "DELETE FROM "+s.metadata.MetadataTableName+" WHERE key = $1", "last-cleanup-state-v2-"+s.metadata.TablePrefix)
+	require.NoError(t, err)
 	require.NoError(t, s.CleanupExpired())
 	var expired int
 	require.NoError(t, s.db.QueryRow(t.Context(), "SELECT count(*) FROM "+s.metadata.TableName(pgTableState)+" WHERE expires_at < now()").Scan(&expired))

@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -332,8 +333,8 @@ func (m *MongoDB) findWorkflowRows(ctx context.Context, req *state.ListWorkflows
 		SetSort(sort).
 		SetProjection(bson.D{{Key: id, Value: 1}, {Key: wfStatus, Value: 1}, {Key: wfCreated, Value: 1}, {Key: wfCompleted, Value: 1}}).
 		SetHint(hint)
-	if limit > 0 {
-		opts.SetLimit(int64(limit))
+	if limit > 0 && limit <= math.MaxInt32 {
+		opts.SetBatchSize(int32(limit))
 	}
 	cur, err := m.collection.Find(ctx, bson.D{{Key: "$and", Value: and}}, opts)
 	if err != nil {
@@ -344,7 +345,20 @@ func (m *MongoDB) findWorkflowRows(ctx context.Context, req *state.ListWorkflows
 	}
 	defer cur.Close(ctx)
 	var rows []workflowRow
-	if err = cur.All(ctx, &rows); err != nil {
+	for (limit <= 0 || len(rows) < limit) && cur.Next(ctx) {
+		var row workflowRow
+		if err = cur.Decode(&row); err != nil {
+			return nil, fmt.Errorf("failed to decode a workflow row: %w", err)
+		}
+		// The status is the last key of the time indexes, so a status change
+		// while the cursor reads moves the row's entry just after its old one,
+		// and the cursor can return the row again, next to its first copy.
+		if n := len(rows); n > 0 && rows[n-1].Key == row.Key {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	if err = cur.Err(); err != nil {
 		if m.workflowIndexMissing(err) {
 			return nil, state.ErrWorkflowListNotReady
 		}

@@ -252,6 +252,24 @@ func TestPostgreSQL(t *testing.T) {
 			n, err = countRowsInTable(ctx, dbClient, "mig2_workflow_index")
 			require.NoError(t, err)
 			assert.Equal(t, 0, n)
+
+			// A crash after migration 3 and before its level was recorded
+			// runs it again: it adds no second set of indexes.
+			countIndexes := func() int {
+				var c int
+				require.NoError(t, dbClient.QueryRow(ctx, "SELECT count(*) FROM pg_indexes WHERE tablename = 'mig2_workflow_index'").Scan(&c))
+				return c
+			}
+			indexes := countIndexes()
+			assert.Equal(t, 5, indexes, "the primary key and four indexes")
+			require.NoError(t, setValueInMetadataTable(ctx, dbClient, "mig2_metadata", "migrations-state-v2-mig2_", "'2'"))
+			again := postgresql.NewPostgreSQLStateStore(log).(*postgresql.PostgreSQL)
+			require.NoError(t, again.Init(ctx, md), "failed to init")
+			require.NoError(t, again.Close())
+			level, err = getMigrationLevel(dbClient, "mig2_metadata", "mig2_")
+			require.NoError(t, err)
+			assert.Equal(t, migrationLevel, level)
+			assert.Equal(t, indexes, countIndexes())
 		})
 
 		t.Run("initialize components concurrently", func(t *testing.T) {

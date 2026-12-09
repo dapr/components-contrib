@@ -73,6 +73,12 @@ var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 // that starts to match during the walk (a status that becomes selected, a
 // completed time that is set) is returned when its position is after the
 // walk, and missed when it is behind.
+//
+// A page reads index entries in the order of the request. Without statuses,
+// or in the status order, it reads about as many entries as it returns. In a
+// time order with statuses, it reads the entries of the time range, past the
+// rows of other statuses, until the page is full: a selected status that is
+// rare in a wide range can read the whole range for one page.
 type WorkflowLister interface {
 	ListWorkflows(ctx context.Context, req *ListWorkflowsRequest) (*ListWorkflowsResponse, error)
 }

@@ -69,6 +69,14 @@ func TestParseWorkflowAttributes(t *testing.T) {
 			key: key,
 			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCreatedAt: "yesterday"},
 		},
+		"created time before 1678": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCreatedAt: "1500-01-01T00:00:00Z"},
+		},
+		"completed time after 2262": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCompletedAt: "3000-01-01T00:00:00Z"},
+		},
 		"malformed completed time": {
 			key: key,
 			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "1", WorkflowMetadataCompletedAt: "2026-01-02"},

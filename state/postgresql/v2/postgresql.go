@@ -493,10 +493,10 @@ WHERE
 	}
 
 	// The workflow attributes are written in the same statement as the row,
-	// so a single set is atomic too. The RETURNING of w is for CockroachDB,
-	// which rejects a WITH clause that returns no columns. A set without attributes runs the state
-	// query alone and leaves those of the row. The statement returns the rows
-	// the state query wrote, so RowsAffected counts them.
+	// so a single set is atomic too. A set without attributes leaves those of
+	// a live row. The statement returns the rows the state query wrote, so
+	// RowsAffected counts them. Every WITH clause returns a column, which
+	// CockroachDB requires.
 	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
 	if wf != nil && len(wf.Scope)+len(req.Key) > p.maxWorkflowEntry {
 		// A B-tree entry has a size limit (about 2.7 KB on 8 KB pages), and
@@ -517,6 +517,17 @@ ON CONFLICT (key) DO UPDATE SET
 RETURNING key)
 SELECT key FROM s`
 		params = append(params, wf.Scope, wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
+	} else if !req.HasETag() {
+		// The upsert makes a new row of an expired one that the cleanup has
+		// not deleted yet. Its attributes go with it, as with a delete, so the
+		// new row does not show those of the old one. An update with an etag
+		// never writes an expired row.
+		query = `WITH d AS (
+DELETE FROM ` + p.metadata.TableName(pgTableWorkflowIndex) + ` w
+USING ` + p.metadata.TableName(pgTableState) + ` x
+WHERE w.key = $1 AND x.key = $1 AND x.expires_at IS NOT NULL AND x.expires_at < now()
+RETURNING w.key), s AS (` + strings.TrimRight(strings.TrimSpace(query), ";") + ` RETURNING key)
+SELECT key FROM s`
 	}
 
 	result, err := db.Exec(parentCtx, query, params...)

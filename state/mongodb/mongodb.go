@@ -277,9 +277,16 @@ func (m *MongoDB) setInternal(ctx context.Context, req *state.SetRequest) error 
 		{Key: etag, Value: etagV.String()},
 	}
 	// In the same document, so in the same write as the value. A set without
-	// attributes leaves those of the document.
+	// attributes leaves those of a live document, and removes those of an
+	// expired one that the TTL monitor has not deleted yet: the set makes a
+	// new document, which must not show the attributes of the old one. This
+	// stage sees the old _ttl; the next one sets the new.
 	if wf != nil {
 		set = append(set, bson.E{Key: wfField, Value: workflowDoc(wf)})
+	} else {
+		set = append(set, bson.E{Key: wfField, Value: bson.D{{Key: "$cond", Value: bson.A{
+			getFilterExpired()[0].Value, "$$REMOVE", "$" + wfField,
+		}}}})
 	}
 
 	update := make(mongo.Pipeline, 2)

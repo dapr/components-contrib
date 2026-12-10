@@ -153,17 +153,55 @@ func (s EnvironmentSettings) addSpiffeWorkloadIdentityProvider(creds *[]azcore.T
 func (s EnvironmentSettings) addManagedIdentityProvider(timeout time.Duration, creds *[]azcore.TokenCredential, errs *[]error) {
 	c := s.GetMSI()
 	msiCred, err := c.GetTokenCredential()
+	if err != nil {
+		*errs = append(*errs, err)
+		return
+	}
 
 	// We need to use a timeout for MSI on environments where it is not available because the request for the default IMDS endpoint can hang for several minutes.
-	if !isCloudServiceWithManagedIdentity() && !isVirtualMachineWithManagedIdentity() {
-		msiCred = &timeoutWrapper{cred: msiCred, authmethod: "managed identity", timeout: timeout}
+	if !isCloudServiceWithManagedIdentity() {
+		msiCred = newIMDSProbeCredential(msiCred, timeout)
 	}
+	*creds = append(*creds, msiCred)
+}
 
-	if err == nil {
-		*creds = append(*creds, msiCred)
-	} else {
-		*errs = append(*errs, err)
+// imdsProbe is a variable so tests can replace it.
+var imdsProbe = isVirtualMachineWithManagedIdentity
+
+// imdsProbeCredential checks IMDS reachability in the background and waits for the result only on its first GetToken,
+// so building the credential chain doesn't block when IMDS is unreachable.
+// On a VM with managed identity the timeout is not applied; elsewhere the credential is wrapped in timeoutWrapper.
+type imdsProbeCredential struct {
+	cred    azcore.TokenCredential
+	wrapped *timeoutWrapper
+	done    chan struct{}
+	onVM    bool
+}
+
+func newIMDSProbeCredential(cred azcore.TokenCredential, timeout time.Duration) *imdsProbeCredential {
+	c := &imdsProbeCredential{
+		cred:    cred,
+		wrapped: &timeoutWrapper{cred: cred, authmethod: "managed identity", timeout: timeout},
+		done:    make(chan struct{}),
 	}
+	probe := imdsProbe
+	go func() {
+		c.onVM = probe()
+		close(c.done)
+	}()
+	return c
+}
+
+func (c *imdsProbeCredential) GetToken(ctx context.Context, opts policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		return azcore.AccessToken{}, fmt.Errorf("managed identity: waiting for IMDS probe: %w", ctx.Err())
+	}
+	if c.onVM {
+		return c.cred.GetToken(ctx, opts)
+	}
+	return c.wrapped.GetToken(ctx, opts)
 }
 
 func (s EnvironmentSettings) addCLIProvider(timeout time.Duration, creds *[]azcore.TokenCredential, errs *[]error) {
@@ -264,7 +302,7 @@ func (s EnvironmentSettings) GetTokenCredential() (azcore.TokenCredential, error
 	if len(creds) == 0 {
 		return nil, fmt.Errorf("no suitable token provider for Azure AD; errors: %w", errors.Join(errs...))
 	}
-	// The ChainedTokenCredential executes the auth methods (with their given timeouts) in order. No execution occurs before this method.
+	// The ChainedTokenCredential executes the auth methods (with their given timeouts) in order. No token request occurs before this method (only the background IMDS reachability probe).
 	// As such there is no option to run the auth methods in parallel.
 	// It would be ideal if the Azure SDK for Go team could support a parallel execution option.
 	return azidentity.NewChainedTokenCredential(creds, nil)

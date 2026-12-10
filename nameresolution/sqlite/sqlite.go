@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,11 @@ var ErrNoHost = errors.New("no host found with the given ID")
 
 // Internally-used error to indicate the registration was lost
 var errRegistrationLost = errors.New("host registration lost")
+
+// cleanupSafetyMargin is added to the clean-up threshold on top of UpdateInterval + Timeout.
+// It keeps a host whose renewal is still in progress when the clean-up runs.
+// last_update has a resolution of one second, so one second is enough.
+const cleanupSafetyMargin = time.Second
 
 type resolver struct {
 	logger         logger.Logger
@@ -58,12 +64,20 @@ func NewResolver(logger logger.Logger) nameresolution.Resolver {
 }
 
 // Init initializes the name resolver.
-func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
+func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) (err error) {
 	if s.closed.Load() {
 		return errors.New("component is closed")
 	}
 
-	err := s.metadata.InitWithMetadata(md)
+	// The runtime does not call Close when Init fails.
+	// Release anything acquired before the error (DB connection, GC).
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+
+	err = s.metadata.InitWithMetadata(md)
 	if err != nil {
 		return err
 	}
@@ -121,14 +135,19 @@ func (s *resolver) initGC() (err error) {
 				VALUES ('nr-last-cleanup', CURRENT_TIMESTAMP)
 				ON CONFLICT (key)
 				DO UPDATE SET value = CURRENT_TIMESTAMP
-					WHERE unixepoch(CURRENT_TIMESTAMP) - unixepoch(value)  > ?;`,
+					-- unixepoch returns seconds; the garbage collector passes the interval in milliseconds
+					WHERE (unixepoch(CURRENT_TIMESTAMP) - unixepoch(value)) * 1000 > ?;`,
 				s.metadata.MetadataTableName,
 			), arg
 		},
+		// ResolveID already ignores hosts older than UpdateInterval.
+		// The extra Timeout + cleanupSafetyMargin keeps a host whose renewal is still in progress.
 		DeleteExpiredValuesQuery: fmt.Sprintf(
-			`DELETE FROM %s WHERE unixepoch(CURRENT_TIMESTAMP) - last_update < %d`,
+			`DELETE FROM %s WHERE unixepoch(CURRENT_TIMESTAMP) - last_update >= %d`,
 			s.metadata.TableName,
-			int(s.metadata.UpdateInterval.Seconds()),
+			int(s.metadata.UpdateInterval.Seconds())+
+				int(math.Ceil(s.metadata.Timeout.Seconds()))+
+				int(cleanupSafetyMargin/time.Second),
 		),
 		CleanupInterval: s.metadata.CleanupInterval,
 		DB:              commonsql.AdaptDatabaseSQLConn(s.db),
@@ -143,7 +162,7 @@ func (s *resolver) registerHost(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate registration ID: %w", err)
 	}
-	s.registrationID = u.String()
+	registrationID := u.String()
 
 	queryCtx, queryCancel := context.WithTimeout(ctx, s.metadata.Timeout)
 	defer queryCancel()
@@ -153,11 +172,14 @@ func (s *resolver) registerHost(ctx context.Context) error {
 	// TODO: Add support for namespacing. See https://github.com/dapr/components-contrib/issues/3179
 	_, err = s.db.ExecContext(queryCtx,
 		fmt.Sprintf("REPLACE INTO %s (registration_id, address, app_id, namespace, last_update) VALUES (?, ?, ?, ?, unixepoch(CURRENT_TIMESTAMP))", s.metadata.TableName),
-		s.registrationID, s.metadata.GetAddress(), s.metadata.appID, "",
+		registrationID, s.metadata.GetAddress(), s.metadata.appID, "",
 	)
 	if err != nil {
 		return fmt.Errorf("failed to register host: %w", err)
 	}
+
+	// Set only on success, so Close does not try to deregister a host that was never registered
+	s.registrationID = registrationID
 
 	return nil
 }
@@ -169,8 +191,10 @@ func (s *resolver) renewRegistration() {
 
 	addr := s.metadata.GetAddress()
 
-	// Update every UpdateInterval - Timeout (+ 1 second buffer)
+	// Update every UpdateInterval - Timeout
 	// This is because the record has to be updated every UpdateInterval, but we allow up to "timeout" for it to be performed
+	// The "- 1" subtracts one nanosecond, which only keeps the period strictly below UpdateInterval - Timeout
+	// Validation requires UpdateInterval - Timeout >= 1s, so the period is always positive
 	d := s.metadata.UpdateInterval - s.metadata.Timeout - 1
 	s.logger.Debugf("Started renewing host registration in background with interval %v", s.metadata.UpdateInterval)
 	t := time.NewTicker(d)

@@ -17,9 +17,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDoReadPipeline(t *testing.T) {
+	clients := []struct {
+		name string
+		new  func(*Settings) (RedisClient, error)
+	}{{"v8", newV8Client}, {"v9", newV9Client}}
+
+	for _, c := range clients {
+		t.Run(c.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			require.NoError(t, server.Set("legacy", "value"))
+			client, err := c.new(&Settings{Host: server.Addr()})
+			require.NoError(t, err)
+
+			commands := [][]any{{"HGETALL", "legacy"}, {"GET", "missing"}, {"GET", "legacy"}}
+			results, err := client.DoReadPipeline(t.Context(), commands)
+			require.NoError(t, err)
+			require.Len(t, results, len(commands))
+			require.ErrorContains(t, results[0].Err, "WRONGTYPE")
+			assert.True(t, client.IsNilValueError(results[1].Err))
+			assert.Equal(t, ReadResult{Value: "value"}, results[2])
+
+			require.NoError(t, client.Close())
+			_, err = client.DoReadPipeline(t.Context(), commands)
+			require.ErrorContains(t, err, "client is closed")
+		})
+	}
+}
 
 const (
 	host                  = "redisHost"

@@ -14,6 +14,7 @@ limitations under the License.
 package sqlite
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -170,6 +171,9 @@ func TestSqliteNameResolverCleanup(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, nr.Close())
+	})
 
 	insertHost := func(t *testing.T, address string, age int64) {
 		t.Helper()
@@ -214,6 +218,106 @@ func TestSqliteNameResolverCleanup(t *testing.T) {
 		assert.False(t, hostExists(t, "stale:2"), "stale host must be deleted")
 		assert.True(t, hostExists(t, "live:1"), "live host must be kept")
 	})
+}
 
-	require.NoError(t, nr.Close())
+func TestSqliteNameResolverCleanupBoundary(t *testing.T) {
+	nr := NewResolver(logger.NewLogger("test")).(*resolver)
+
+	err := nr.Init(t.Context(), nameresolution.Metadata{
+		Instance: nameresolution.Instance{
+			Address:          "127.0.0.1",
+			DaprInternalPort: 1234,
+			AppID:            "myapp",
+		},
+		Configuration: map[string]string{
+			"connectionString": filepath.Join(t.TempDir(), "nr.db"),
+			"cleanupInterval":  "1h",
+			"updateInterval":   "120s",
+			"timeout":          "5s",
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, nr.Close())
+	})
+
+	// Threshold is updateInterval (120s) + timeout (5s) + cleanupSafetyMargin (1s) = 126s
+	now := time.Now().Unix()
+	_, err = nr.db.Exec("INSERT INTO hosts VALUES ('in-grace', 'in-grace', 'app', '', ?), ('expired', 'expired', 'app', '', ?)",
+		now-123, now-130)
+	require.NoError(t, err)
+
+	require.NoError(t, nr.gc.CleanupExpired())
+
+	var addresses []string
+	rows, err := nr.db.Query("SELECT address FROM hosts ORDER BY address")
+	require.NoError(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var a string
+		require.NoError(t, rows.Scan(&a))
+		addresses = append(addresses, a)
+	}
+	require.NoError(t, rows.Err())
+
+	// A host past updateInterval but within the timeout and safety margin may still be renewing, so it is kept
+	assert.Equal(t, []string{"127.0.0.1:1234", "in-grace"}, addresses)
+}
+
+func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
+	md := func(dbPath string) nameresolution.Metadata {
+		return nameresolution.Metadata{
+			Instance: nameresolution.Instance{
+				Address:          "127.0.0.1",
+				DaprInternalPort: 1234,
+				AppID:            "myapp",
+			},
+			Configuration: map[string]string{
+				"connectionString": dbPath,
+				"cleanupInterval":  "1h",
+			},
+		}
+	}
+	execRaw := func(t *testing.T, dbPath string, query string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", "file:"+dbPath)
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.Exec(query)
+		require.NoError(t, err)
+	}
+	assertClosed := func(t *testing.T, nr *resolver) {
+		t.Helper()
+		assert.True(t, nr.closed.Load(), "resolver must be closed")
+		require.NotNil(t, nr.db)
+		require.ErrorContains(t, nr.db.Ping(), "database is closed")
+	}
+
+	t.Run("migration fails after the connection is opened", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "nr.db")
+		// A hosts table that the migrations did not create makes migration 0 fail
+		execRaw(t, dbPath, "CREATE TABLE hosts (id INTEGER)")
+
+		nr := NewResolver(logger.NewLogger("test")).(*resolver)
+		err := nr.Init(t.Context(), md(dbPath))
+		require.ErrorContains(t, err, "failed to perform migrations")
+		assertClosed(t, nr)
+	})
+
+	t.Run("registration fails after the garbage collector is started", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "nr.db")
+
+		// Run the migrations once, then block inserts into the hosts table
+		first := NewResolver(logger.NewLogger("test")).(*resolver)
+		require.NoError(t, first.Init(t.Context(), md(dbPath)))
+		require.NoError(t, first.Close())
+		execRaw(t, dbPath, "CREATE TRIGGER block_insert BEFORE INSERT ON hosts BEGIN SELECT RAISE(FAIL, 'blocked'); END")
+
+		nr := NewResolver(logger.NewLogger("test")).(*resolver)
+		err := nr.Init(t.Context(), md(dbPath))
+		require.ErrorContains(t, err, "failed to register host")
+		assert.NotContains(t, err.Error(), "no row deleted", "Close must not deregister a host that was never registered")
+		require.NotNil(t, nr.gc)
+		assertClosed(t, nr)
+	})
 }

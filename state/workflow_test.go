@@ -15,6 +15,7 @@ package state
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ func TestParseWorkflowAttributes(t *testing.T) {
 	completed := created.Add(time.Hour)
 	nearMin := time.Unix(0, math.MinInt64+1).UTC()
 	nearMax := time.Unix(0, math.MaxInt64-1).UTC()
+	longName := strings.Repeat("n", WorkflowMaxNameLen)
 
 	tests := map[string]struct {
 		key  string
@@ -42,8 +44,23 @@ func TestParseWorkflowAttributes(t *testing.T) {
 				WorkflowMetadataStatus:      "1",
 				WorkflowMetadataCreatedAt:   created.Format(time.RFC3339Nano),
 				WorkflowMetadataCompletedAt: completed.Format(time.RFC3339Nano),
+				WorkflowMetadataName:        "order",
 			},
-			want: &WorkflowAttributes{Scope: scope, Status: 1, CreatedAt: &created, CompletedAt: &completed},
+			want: &WorkflowAttributes{Scope: scope, Name: "order", Status: 1, CreatedAt: &created, CompletedAt: &completed},
+		},
+		"empty name": {
+			key:  key,
+			md:   map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: ""},
+			want: &WorkflowAttributes{Scope: scope, Status: 0},
+		},
+		"name at the maximum length": {
+			key:  key,
+			md:   map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: longName},
+			want: &WorkflowAttributes{Scope: scope, Name: longName, Status: 0},
+		},
+		"name too long": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: longName + "n"},
 		},
 		"no times": {
 			key:  key,
@@ -111,6 +128,7 @@ func TestParseWorkflowAttributes(t *testing.T) {
 			}
 			require.NotNil(t, got)
 			assert.Equal(t, tc.want.Scope, got.Scope)
+			assert.Equal(t, tc.want.Name, got.Name)
 			assert.Equal(t, tc.want.Status, got.Status)
 			assertTime(t, tc.want.CreatedAt, got.CreatedAt)
 			assertTime(t, tc.want.CompletedAt, got.CompletedAt)
@@ -140,6 +158,7 @@ func TestListWorkflowsRequestMatches(t *testing.T) {
 	}
 	running := &WorkflowAttributes{Status: 0, CreatedAt: at(10)}
 	done := &WorkflowAttributes{Status: 1, CreatedAt: at(10), CompletedAt: at(12)}
+	named := &WorkflowAttributes{Name: "order", Status: 0, CreatedAt: at(10)}
 
 	tests := map[string]struct {
 		req  ListWorkflowsRequest
@@ -159,6 +178,11 @@ func TestListWorkflowsRequestMatches(t *testing.T) {
 		"status and time both match":           {req: ListWorkflowsRequest{Statuses: []int32{1}, CreatedTo: at(11)}, a: done, want: true},
 		"status matches and time does not":     {req: ListWorkflowsRequest{Statuses: []int32{1}, CreatedFrom: at(11)}, a: done},
 		"created bound excludes unset created": {req: ListWorkflowsRequest{CreatedTo: at(11)}, a: &WorkflowAttributes{Status: 0}},
+		"name matches":                         {req: ListWorkflowsRequest{Name: "order"}, a: named, want: true},
+		"name does not match":                  {req: ListWorkflowsRequest{Name: "other"}, a: named},
+		"name excludes the empty name":         {req: ListWorkflowsRequest{Name: "order"}, a: running},
+		"no name selects any name":             {req: ListWorkflowsRequest{Statuses: []int32{0}}, a: named, want: true},
+		"name matches and status does not":     {req: ListWorkflowsRequest{Name: "order", Statuses: []int32{1}}, a: named},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

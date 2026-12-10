@@ -75,7 +75,7 @@ func TestWorkflowListerIntegration(t *testing.T) {
 	other := "other||a||metadata"
 	_, err := s.db.Exec(t.Context(), "INSERT INTO "+s.metadata.TableName(pgTableState)+" (key, value, etag) VALUES ($1, '\"v\"', gen_random_uuid())", other)
 	require.NoError(t, err)
-	_, err = s.db.Exec(t.Context(), "INSERT INTO "+s.metadata.TableName(pgTableWorkflowIndex)+" (key, scope_hash, status) VALUES ($1, $2, 0)", other, workflowScopeHash(scope))
+	_, err = s.db.Exec(t.Context(), "INSERT INTO "+s.metadata.TableName(pgTableWorkflowIndex)+" (key, scope_hash, name, status) VALUES ($1, $2, '', 0)", other, workflowScopeHash(scope))
 	require.NoError(t, err)
 	resp, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
 	require.NoError(t, err)

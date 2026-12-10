@@ -261,7 +261,7 @@ func TestPostgreSQL(t *testing.T) {
 				return c
 			}
 			indexes := countIndexes()
-			assert.Equal(t, 5, indexes, "the primary key and four indexes")
+			assert.Equal(t, 9, indexes, "the primary key and eight indexes")
 			require.NoError(t, setValueInMetadataTable(ctx, dbClient, "mig2_metadata", "migrations-state-v2-mig2_", "'2'"))
 			again := postgresql.NewPostgreSQLStateStore(log).(*postgresql.PostgreSQL)
 			require.NoError(t, again.Init(ctx, md), "failed to init")

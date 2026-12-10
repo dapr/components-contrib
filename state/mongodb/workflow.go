@@ -33,6 +33,7 @@ const (
 	// Unix nanoseconds, so a range is exact; BSON dates keep milliseconds.
 	wfField              = "_wf"
 	wfScope              = wfField + ".scope"
+	wfName               = wfField + ".name"
 	wfStatus             = wfField + ".status"
 	wfCreated            = wfField + ".created"
 	wfCompleted          = wfField + ".completed"
@@ -40,12 +41,18 @@ const (
 	wfKeyIndexName       = "dapr_workflow_list_key"
 	wfCreatedIndexName   = "dapr_workflow_list_created"
 	wfCompletedIndexName = "dapr_workflow_list_completed"
-	wfIndexRetryWait     = 30 * time.Second
+	// The name twins of the indexes above, for a request with a name.
+	wfNameIndexName          = "dapr_workflow_list_name"
+	wfNameKeyIndexName       = "dapr_workflow_list_name_key"
+	wfNameCreatedIndexName   = "dapr_workflow_list_name_created"
+	wfNameCompletedIndexName = "dapr_workflow_list_name_completed"
+	wfIndexRetryWait         = 30 * time.Second
 )
 
 func workflowDoc(a *state.WorkflowAttributes) bson.D {
 	return bson.D{
 		{Key: "scope", Value: a.Scope},
+		{Key: "name", Value: a.Name},
 		{Key: "status", Value: a.Status},
 		{Key: "created", Value: unixNanos(a.CreatedAt)},
 		{Key: "completed", Value: unixNanos(a.CompletedAt)},
@@ -108,6 +115,22 @@ func (m *MongoDB) ensureWorkflowIndex() {
 		{
 			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfCompleted, Value: 1}, {Key: id, Value: 1}, {Key: wfStatus, Value: 1}},
 			Options: options.Index().SetName(wfCompletedIndexName).SetPartialFilterExpression(partialCompleted),
+		},
+		{
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfName, Value: 1}, {Key: wfStatus, Value: 1}, {Key: id, Value: 1}},
+			Options: options.Index().SetName(wfNameIndexName).SetPartialFilterExpression(partial),
+		},
+		{
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfName, Value: 1}, {Key: id, Value: 1}},
+			Options: options.Index().SetName(wfNameKeyIndexName).SetPartialFilterExpression(partial),
+		},
+		{
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfName, Value: 1}, {Key: wfCreated, Value: 1}, {Key: id, Value: 1}, {Key: wfStatus, Value: 1}},
+			Options: options.Index().SetName(wfNameCreatedIndexName).SetPartialFilterExpression(partial),
+		},
+		{
+			Keys:    bson.D{{Key: wfScope, Value: 1}, {Key: wfName, Value: 1}, {Key: wfCompleted, Value: 1}, {Key: id, Value: 1}, {Key: wfStatus, Value: 1}},
+			Options: options.Index().SetName(wfNameCompletedIndexName).SetPartialFilterExpression(partialCompleted),
 		},
 	}
 	go func() {
@@ -202,9 +225,10 @@ func (r workflowRow) position(order state.WorkflowOrder) state.WorkflowPosition 
 // (_wf.scope, _wf.created, _id, _wf.status) and
 // (_wf.scope, _wf.completed, _id, _wf.status) for a request with a time
 // bound, (_wf.scope, _wf.status, _id) for a request with statuses only, and
-// (_wf.scope, _id) for a request without either. Each query reads the index
-// in its order, one status at a time in the status order, and stops after
-// the page. A request with a time bound and statuses reads the index entries
+// (_wf.scope, _id) for a request without either. A request with a name uses
+// the twin of the index with _wf.name after _wf.scope. Each query reads the
+// index in its order, one status at a time in the status order, and stops
+// after the page. A request with a time bound and statuses reads the index entries
 // of the time range until the page is full: the status is the last key of
 // the time indexes, so the entries of other statuses are skipped in the
 // index, without reading their documents. A request with a created bound and
@@ -308,19 +332,23 @@ func afterFilter(order state.WorkflowOrder, after *state.WorkflowPosition) bson.
 func (m *MongoDB) findWorkflowRows(ctx context.Context, req *state.ListWorkflowsRequest, order state.WorkflowOrder, status *int32, after bson.D, limit int) ([]workflowRow, error) {
 	and := bson.A{bson.D{{Key: wfScope, Value: req.Scope}}, getFilterTTL()}
 	sort := bson.D{{Key: id, Value: 1}}
-	hint := wfKeyIndexName
+	hint, nameHint := wfKeyIndexName, wfNameKeyIndexName
 	switch order {
 	case state.WorkflowOrderStatus:
 		and = append(and, bson.D{{Key: wfStatus, Value: *status}})
 		sort = bson.D{{Key: wfStatus, Value: 1}, {Key: id, Value: 1}}
-		hint = wfIndexName
+		hint, nameHint = wfIndexName, wfNameIndexName
 	case state.WorkflowOrderCreated:
 		sort = bson.D{{Key: wfCreated, Value: 1}, {Key: id, Value: 1}}
-		hint = wfCreatedIndexName
+		hint, nameHint = wfCreatedIndexName, wfNameCreatedIndexName
 	case state.WorkflowOrderCompleted:
 		and = append(and, bson.D{wfCompletedIsSet})
 		sort = bson.D{{Key: wfCompleted, Value: 1}, {Key: id, Value: 1}}
-		hint = wfCompletedIndexName
+		hint, nameHint = wfCompletedIndexName, wfNameCompletedIndexName
+	}
+	if req.Name != "" {
+		and = append(and, bson.D{{Key: wfName, Value: req.Name}})
+		hint = nameHint
 	}
 	if status == nil && len(req.Statuses) > 0 {
 		and = append(and, bson.D{{Key: wfStatus, Value: bson.D{{Key: "$in", Value: req.Statuses}}}})

@@ -40,9 +40,10 @@ func workflowScopeHash(scope string) int64 {
 // workflow index table: (scope_hash, created_at, key) and
 // (scope_hash, completed_at, key) for a request with a time bound,
 // (scope_hash, status, key) for a request with statuses only, and
-// (scope_hash, key) for a request without either. Each
-// query reads the index in its order, one status at a time in the status
-// order, and stops after the page. A request with a time bound and statuses
+// (scope_hash, key) for a request without either. A request with a name uses
+// the twin of the index with name after scope_hash. Each query reads
+// the index in its order, one status at a time in the status order, and
+// stops after the page. A request with a time bound and statuses
 // reads the index entries of the time range until the page is full: the
 // status is an INCLUDE column of the time indexes, so the entries of other
 // statuses are skipped in the index. A request with a created bound and a
@@ -132,6 +133,9 @@ func (p *PostgreSQL) listWorkflowRows(ctx context.Context, req *state.ListWorkfl
 	arg := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
+	}
+	if req.Name != "" {
+		where = append(where, "w.name = "+arg(req.Name)+"::text")
 	}
 	// n is the column of the number of the position.
 	n := "0::bigint"

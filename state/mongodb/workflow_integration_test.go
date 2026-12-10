@@ -88,12 +88,16 @@ func indexNames(t *testing.T, s *MongoDB) []string {
 	return names
 }
 
-var listIndexNames = []string{wfIndexName, wfKeyIndexName, wfCreatedIndexName, wfCompletedIndexName}
+var listIndexNames = []string{
+	wfIndexName, wfKeyIndexName, wfCreatedIndexName, wfCompletedIndexName,
+	wfNameIndexName, wfNameKeyIndexName, wfNameCreatedIndexName, wfNameCompletedIndexName,
+}
 
 func setWorkflow(t *testing.T, s *MongoDB, key, scope string) {
 	t.Helper()
 	require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v"), Metadata: map[string]string{
 		state.WorkflowMetadataScope:       scope,
+		state.WorkflowMetadataName:        "order",
 		state.WorkflowMetadataStatus:      "1",
 		state.WorkflowMetadataCreatedAt:   "2026-01-01T00:00:00Z",
 		state.WorkflowMetadataCompletedAt: "2026-01-02T00:00:00Z",
@@ -111,10 +115,14 @@ func TestWorkflowListerIntegration(t *testing.T) {
 	setWorkflow(t, s, scope+"a||metadata", scope)
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	for index, req := range map[string]*state.ListWorkflowsRequest{
-		wfIndexName:          {Scope: scope, Statuses: []int32{1}},
-		wfKeyIndexName:       {Scope: scope},
-		wfCreatedIndexName:   {Scope: scope, CreatedFrom: &from},
-		wfCompletedIndexName: {Scope: scope, CompletedFrom: &from},
+		wfIndexName:              {Scope: scope, Statuses: []int32{1}},
+		wfKeyIndexName:           {Scope: scope},
+		wfCreatedIndexName:       {Scope: scope, CreatedFrom: &from},
+		wfCompletedIndexName:     {Scope: scope, CompletedFrom: &from},
+		wfNameIndexName:          {Scope: scope, Name: "order", Statuses: []int32{1}},
+		wfNameKeyIndexName:       {Scope: scope, Name: "order"},
+		wfNameCreatedIndexName:   {Scope: scope, Name: "order", CreatedFrom: &from},
+		wfNameCompletedIndexName: {Scope: scope, Name: "order", CompletedFrom: &from},
 	} {
 		_, err := s.collection.Indexes().DropOne(t.Context(), index)
 		require.NoError(t, err)

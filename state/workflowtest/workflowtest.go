@@ -53,19 +53,23 @@ func at(sec int) *time.Time { return ptr.Of(base.Add(time.Duration(sec) * time.S
 
 type instance struct {
 	key       string
+	name      string
 	status    int32
 	created   *time.Time
 	completed *time.Time
 }
 
 func (i instance) attrs(scope string) *state.WorkflowAttributes {
-	return &state.WorkflowAttributes{Scope: scope, Status: i.status, CreatedAt: i.created, CompletedAt: i.completed}
+	return &state.WorkflowAttributes{Scope: scope, Name: i.name, Status: i.status, CreatedAt: i.created, CompletedAt: i.completed}
 }
 
 func metadataOf(scope string, i instance) map[string]string {
 	md := map[string]string{
 		state.WorkflowMetadataScope:  scope,
 		state.WorkflowMetadataStatus: strconv.Itoa(int(i.status)),
+	}
+	if i.name != "" {
+		md[state.WorkflowMetadataName] = i.name
 	}
 	if i.created != nil {
 		md[state.WorkflowMetadataCreatedAt] = i.created.Format(time.RFC3339Nano)
@@ -96,12 +100,14 @@ func newScope() (string, string) {
 	return p, p
 }
 
-// fixture writes instances with every shape the contract covers.
+// fixture writes instances with every shape the contract covers. The names
+// cycle apart from the statuses, and some instances have the empty name.
 func fixture(t *testing.T, s Store, scope, prefix string) []instance {
 	t.Helper()
 	insts := make([]instance, 0, 29)
+	names := []string{"", "order", "payment"}
 	for n := range 24 {
-		in := instance{key: fmt.Sprintf("%sinst-%02d||metadata", prefix, n), created: at(n)}
+		in := instance{key: fmt.Sprintf("%sinst-%02d||metadata", prefix, n), name: names[n%3], created: at(n)}
 		switch n % 4 {
 		case 0:
 			in.status = running
@@ -120,11 +126,11 @@ func fixture(t *testing.T, s Store, scope, prefix string) []instance {
 	// time, one with a time before 1970, and two created inside the same
 	// microsecond.
 	insts = append(insts,
-		instance{key: prefix + "inst-n1||metadata", status: running, created: ptr.Of(base.Add(300*time.Second + 1100))},
-		instance{key: prefix + "inst-n2||metadata", status: running, created: ptr.Of(base.Add(300*time.Second + 1700))},
-		instance{key: prefix + "inst-x1||metadata", status: completed, created: at(50)},
+		instance{key: prefix + "inst-n1||metadata", name: "order", status: running, created: ptr.Of(base.Add(300*time.Second + 1100))},
+		instance{key: prefix + "inst-n2||metadata", name: "order", status: running, created: ptr.Of(base.Add(300*time.Second + 1700))},
+		instance{key: prefix + "inst-x1||metadata", name: "payment", status: completed, created: at(50)},
 		instance{key: prefix + "inst-x2||metadata", status: running},
-		instance{key: prefix + "inst-x3||metadata", status: failed, created: ptr.Of(time.Unix(-100, 0).UTC()), completed: ptr.Of(time.Unix(0, 0).UTC())},
+		instance{key: prefix + "inst-x3||metadata", name: "order", status: failed, created: ptr.Of(time.Unix(-100, 0).UTC()), completed: ptr.Of(time.Unix(0, 0).UTC())},
 	)
 	for _, in := range insts {
 		save(t, s, scope, in)
@@ -206,6 +212,15 @@ func Run(t *testing.T, s Store) {
 			"to inside a microsecond": {Statuses: []int32{running}, CreatedFrom: at(300), CreatedTo: ptr.Of(base.Add(300*time.Second + 1500))},
 			"far bounds":              {CreatedFrom: ptr.Of(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)), CreatedTo: ptr.Of(time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC))},
 			"bound after 2262":        {CreatedFrom: ptr.Of(time.Date(2263, 1, 1, 0, 0, 0, 0, time.UTC))},
+			"name":                    {Name: "order"},
+			"name and statuses":       {Name: "order", Statuses: []int32{suspended, running, completed}},
+			"name and created":        {Name: "order", CreatedFrom: at(2), CreatedTo: at(301)},
+			"name and completed":      {Name: "payment", CompletedTo: at(1000)},
+			"name, statuses, created": {Name: "order", Statuses: []int32{running}, CreatedFrom: at(0)},
+			"name, both time bounds":  {Name: "payment", CreatedFrom: at(0), CompletedFrom: at(100)},
+			"name in a microsecond":   {Name: "order", CreatedFrom: ptr.Of(base.Add(300*time.Second + 1500)), CreatedTo: ptr.Of(base.Add(300*time.Second + 1800))},
+			"unknown name":            {Name: "refund"},
+			"unknown name, statuses":  {Name: "refund", Statuses: []int32{running}},
 		} {
 			req.Scope = scope
 			want := expected(&req, scope, insts)
@@ -214,6 +229,29 @@ func Run(t *testing.T, s Store) {
 				assert.Equal(t, want, walk(t, s, req, nil), "%s, page size %d", name, size)
 			}
 		}
+	})
+
+	t.Run("names", func(t *testing.T) {
+		scope, prefix := newScope()
+		a := instance{key: prefix + "a||metadata", name: "order", status: running, created: at(1)}
+		b := instance{key: prefix + "b||metadata", status: running, created: at(2)}
+		c := instance{key: prefix + "c||metadata", name: "payment", status: running, created: at(3)}
+		for _, in := range []instance{a, b, c} {
+			save(t, s, scope, in)
+		}
+		named := state.ListWorkflowsRequest{Scope: scope, Name: "order"}
+		assert.Equal(t, []string{a.key}, walk(t, s, named, nil), "the empty name is not returned for a name")
+		assert.Equal(t, []string{a.key, b.key, c.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope}, nil), "without a name every name is returned")
+
+		// A set without attributes keeps the name.
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: a.key, Value: []byte("other")}))
+		assert.Equal(t, []string{a.key}, walk(t, s, named, nil))
+
+		// A set with a new name moves the row.
+		a.name = "payment"
+		save(t, s, scope, a)
+		assert.Empty(t, walk(t, s, named, nil))
+		assert.Equal(t, []string{a.key, c.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Name: "payment"}, nil))
 	})
 
 	t.Run("scopes are apart", func(t *testing.T) {

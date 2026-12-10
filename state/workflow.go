@@ -45,7 +45,14 @@ const (
 	// RFC 3339 with nanoseconds. Empty means unset.
 	WorkflowMetadataCreatedAt   = "workflow.createdAt"
 	WorkflowMetadataCompletedAt = "workflow.completedAt"
+	// WorkflowMetadataName is the workflow name. Empty or missing means the
+	// empty name.
+	WorkflowMetadataName = "workflow.name"
 )
+
+// WorkflowMaxNameLen is the maximum length of a workflow name in bytes: an
+// index entry has a size limit in some stores.
+const WorkflowMaxNameLen = 1024
 
 // ErrWorkflowListNotReady is returned by ListWorkflows when the store cannot
 // serve the request yet, for example while it builds an index. The caller
@@ -63,6 +70,9 @@ var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 //     time, then by key. Its statuses filter the rows.
 //   - Else, a request with statuses is ordered by status, then by key.
 //   - Else, the request is ordered by key.
+//
+// A request with a name reads the same orders within the name: the name
+// filters the rows and does not change the order.
 //
 // The continuation token holds the order and the position of the last row of
 // the page; a token of another order is invalid. A page returns the rows that
@@ -93,6 +103,8 @@ type WorkflowLister interface {
 type ListWorkflowsRequest struct {
 	// Scope is the value of WorkflowMetadataScope. Required.
 	Scope string
+	// Name selects the workflow name. Empty selects any name.
+	Name string
 	// Statuses selects the runtime statuses. Empty selects any status.
 	Statuses []int32
 	// CreatedFrom and CreatedTo bound the created time: [from, to). A bound
@@ -117,6 +129,7 @@ type ListWorkflowsResponse struct {
 // the metadata of a SetRequest.
 type WorkflowAttributes struct {
 	Scope       string
+	Name        string
 	Status      int32
 	CreatedAt   *time.Time
 	CompletedAt *time.Time
@@ -125,8 +138,9 @@ type WorkflowAttributes struct {
 // ParseWorkflowAttributes returns the attributes in the metadata of a
 // SetRequest of key. It returns nil when the metadata has no
 // WorkflowMetadataScope, when key does not start with it, or when an
-// attribute is malformed: the metadata of a request can come from an app, and
-// the attributes must never fail a save that is valid without them.
+// attribute is malformed, a name longer than WorkflowMaxNameLen included: the
+// metadata of a request can come from an app, and the attributes must never
+// fail a save that is valid without them.
 func ParseWorkflowAttributes(key string, md map[string]string) *WorkflowAttributes {
 	scope := md[WorkflowMetadataScope]
 	if scope == "" || !strings.HasPrefix(key, scope) {
@@ -136,7 +150,11 @@ func ParseWorkflowAttributes(key string, md map[string]string) *WorkflowAttribut
 	if err != nil {
 		return nil
 	}
-	a := &WorkflowAttributes{Scope: scope, Status: int32(st)}
+	name := md[WorkflowMetadataName]
+	if len(name) > WorkflowMaxNameLen {
+		return nil
+	}
+	a := &WorkflowAttributes{Scope: scope, Name: name, Status: int32(st)}
 	if a.CreatedAt, err = parseWorkflowTime(md, WorkflowMetadataCreatedAt); err != nil {
 		return nil
 	}
@@ -175,6 +193,9 @@ func (r *ListWorkflowsRequest) Validate() error {
 
 // Matches reports whether a matches the selection of r, without the scope.
 func (r *ListWorkflowsRequest) Matches(a *WorkflowAttributes) bool {
+	if r.Name != "" && a.Name != r.Name {
+		return false
+	}
 	if len(r.Statuses) > 0 && !slices.Contains(r.Statuses, a.Status) {
 		return false
 	}

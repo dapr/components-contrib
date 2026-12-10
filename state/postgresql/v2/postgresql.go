@@ -331,6 +331,8 @@ WHERE r.key = t.key
 		// removes its attributes by the cascade. The indexes hold a hash of
 		// the scope, not the scope: an index entry has a size limit (about
 		// 2.7 KB on 8 KB pages), and the key already starts with the scope.
+		// Each index has a twin with the name after the scope hash, for a
+		// request with a name. The name is short (state.WorkflowMaxNameLen).
 		// The times are Unix
 		// nanoseconds (state.WorkflowUnixNanos): a timestamp column keeps
 		// microseconds, and a bound inside a microsecond would compare wrong.
@@ -355,6 +357,7 @@ WHERE r.key = t.key
 CREATE TABLE IF NOT EXISTS %[1]s (
   key text NOT NULL PRIMARY KEY REFERENCES %[2]s (key) ON DELETE CASCADE,
   scope_hash bigint NOT NULL,
+  name text NOT NULL,
   status integer NOT NULL,
   created_at bigint,
   completed_at bigint
@@ -364,6 +367,10 @@ CREATE INDEX ON %[1]s (scope_hash, status, key) INCLUDE (created_at, completed_a
 CREATE INDEX ON %[1]s (scope_hash, key) INCLUDE (status, created_at, completed_at);
 CREATE INDEX ON %[1]s (scope_hash, created_at, key) INCLUDE (status, completed_at);
 CREATE INDEX ON %[1]s (scope_hash, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
+CREATE INDEX ON %[1]s (scope_hash, name, status, key) INCLUDE (created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, key) INCLUDE (status, created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, created_at, key) INCLUDE (status, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
 `, wfTable, stateTable))
 			if err != nil {
 				return fmt.Errorf("failed to create workflow index table: '%s', %w", wfTable, err)
@@ -498,16 +505,17 @@ WHERE
 	if wf != nil {
 		n := len(params)
 		query = `WITH s AS (` + strings.TrimRight(strings.TrimSpace(query), ";") + ` RETURNING key), w AS (
-INSERT INTO ` + p.metadata.TableName(pgTableWorkflowIndex) + ` (key, scope_hash, status, created_at, completed_at)
-SELECT key, $` + strconv.Itoa(n+1) + `, $` + strconv.Itoa(n+2) + `, $` + strconv.Itoa(n+3) + `::bigint, $` + strconv.Itoa(n+4) + `::bigint FROM s
+INSERT INTO ` + p.metadata.TableName(pgTableWorkflowIndex) + ` (key, scope_hash, name, status, created_at, completed_at)
+SELECT key, $` + strconv.Itoa(n+1) + `, $` + strconv.Itoa(n+2) + `, $` + strconv.Itoa(n+3) + `, $` + strconv.Itoa(n+4) + `::bigint, $` + strconv.Itoa(n+5) + `::bigint FROM s
 ON CONFLICT (key) DO UPDATE SET
   scope_hash = EXCLUDED.scope_hash,
+  name = EXCLUDED.name,
   status = EXCLUDED.status,
   created_at = EXCLUDED.created_at,
   completed_at = EXCLUDED.completed_at
 RETURNING key)
 SELECT key FROM s`
-		params = append(params, workflowScopeHash(wf.Scope), wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
+		params = append(params, workflowScopeHash(wf.Scope), wf.Name, wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
 	}
 
 	result, err := db.Exec(parentCtx, query, params...)

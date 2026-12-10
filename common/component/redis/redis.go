@@ -39,6 +39,10 @@ const (
 	ClusterType = "cluster"
 	NodeType    = "node"
 
+	// DefaultReadTimeout is the pubsub read timeout when none is set. It is also the
+	// XREADGROUP block when readTimeout is negative (no socket timeout).
+	DefaultReadTimeout = 3 * time.Second
+
 	processingTimeoutKey      = "processingTimeout"
 	redeliverIntervalKey      = "redeliverInterval"
 	entryKeepAliveIntervalKey = "entryKeepAliveInterval"
@@ -152,7 +156,7 @@ func ParseClientFromProperties(properties map[string]string, componentType metad
 		// 0 means the default, as documented on ReadTimeout. Applied here, after Decode, so an
 		// explicit "0" gets it too. It also bounds the XREADGROUP block, which would otherwise be BLOCK 0.
 		if settings.ReadTimeout == 0 {
-			settings.ReadTimeout = Duration(3 * time.Second)
+			settings.ReadTimeout = Duration(DefaultReadTimeout)
 		}
 
 		if val, ok := properties[processingTimeoutKey]; ok && val != "" {

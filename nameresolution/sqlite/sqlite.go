@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,7 @@ type resolver struct {
 	db             *sql.DB
 	gc             commonsql.GarbageCollector
 	registrationID string
+	renewing       atomic.Bool
 	closed         atomic.Bool
 	closeCh        chan struct{}
 	wg             sync.WaitGroup
@@ -197,7 +199,10 @@ func (s *resolver) renewRegistration() {
 	// Validation requires UpdateInterval - Timeout >= 1s, so the period is always positive
 	d := s.metadata.UpdateInterval - s.metadata.Timeout - 1
 	s.logger.Debugf("Started renewing host registration in background with interval %v", s.metadata.UpdateInterval)
-	t := time.NewTicker(d)
+
+	// Sidecars that share a database and start together would otherwise renew at the same time
+	// The first renewal is moved earlier by a random amount, which spreads the writes and never shortens the margin before expiry
+	t := time.NewTimer(firstRenewalDelay(d))
 	defer t.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -211,25 +216,49 @@ func (s *resolver) renewRegistration() {
 			return
 
 		case <-t.C:
-			// Renew on the ticker
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				err := s.doRenewRegistration(ctx, addr)
-				if err != nil {
-					// Log errors
-					s.logger.Errorf("Failed to update host registration: %v", err)
-
-					if errors.Is(err, errRegistrationLost) {
-						// This means that our registration has been taken over by another host
-						// It should never happen unless there's something really bad going on
-						// Panicking here to force a restart of Dapr
-						s.logger.Fatalf("Host registration lost")
-					}
-				}
-			}()
+			// Renew on the timer
+			t.Reset(d)
+			s.startRenewal(ctx, addr)
 		}
 	}
+}
+
+// firstRenewalDelay returns a random delay in [d/2, d] for the first renewal
+func firstRenewalDelay(d time.Duration) time.Duration {
+	if d/2 <= 0 {
+		return d
+	}
+	return d - rand.N(d/2+1) //nolint:gosec // Jitter does not need a secure random source
+}
+
+// startRenewal renews the registration in a background goroutine
+// It does nothing and returns false if the previous renewal is still running
+// The period (UpdateInterval - Timeout) can be shorter than Timeout, so a slow renewal can still be running at the next tick
+func (s *resolver) startRenewal(ctx context.Context, addr string) bool {
+	if !s.renewing.CompareAndSwap(false, true) {
+		s.logger.Debug("Skipped host registration renewal: the previous renewal is still running")
+		return false
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.renewing.Store(false)
+
+		err := s.doRenewRegistration(ctx, addr)
+		if err != nil {
+			// Log errors
+			s.logger.Errorf("Failed to update host registration: %v", err)
+
+			if errors.Is(err, errRegistrationLost) {
+				// This means that our registration has been taken over by another host
+				// It should never happen unless there's something really bad going on
+				// Panicking here to force a restart of Dapr
+				s.logger.Fatalf("Host registration lost")
+			}
+		}
+	}()
+	return true
 }
 
 func (s *resolver) doRenewRegistration(ctx context.Context, addr string) error {

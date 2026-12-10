@@ -264,6 +264,52 @@ func TestSqliteNameResolverCleanupBoundary(t *testing.T) {
 	assert.Equal(t, []string{"127.0.0.1:1234", "in-grace"}, addresses)
 }
 
+func TestFirstRenewalDelay(t *testing.T) {
+	d := 3 * time.Second
+	for range 1000 {
+		got := firstRenewalDelay(d)
+		require.GreaterOrEqual(t, got, d/2)
+		require.LessOrEqual(t, got, d)
+	}
+
+	// Too small to jitter
+	assert.Equal(t, time.Duration(1), firstRenewalDelay(1))
+}
+
+func TestSqliteNameResolverStartRenewal(t *testing.T) {
+	nr := NewResolver(logger.NewLogger("test")).(*resolver)
+	err := nr.Init(t.Context(), nameresolution.Metadata{
+		Instance: nameresolution.Instance{
+			Address:          "127.0.0.1",
+			DaprInternalPort: 1234,
+			AppID:            "myapp",
+		},
+		Configuration: map[string]string{
+			"connectionString": filepath.Join(t.TempDir(), "nr.db"),
+			"cleanupInterval":  "0",
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, nr.Close())
+	})
+	addr := nr.metadata.GetAddress()
+
+	t.Run("skips while the previous renewal is running", func(t *testing.T) {
+		nr.renewing.Store(true)
+		assert.False(t, nr.startRenewal(t.Context(), addr))
+		assert.True(t, nr.renewing.Load(), "the guard must stay held by the running renewal")
+		nr.renewing.Store(false)
+	})
+
+	t.Run("runs and releases the guard when done", func(t *testing.T) {
+		require.True(t, nr.startRenewal(t.Context(), addr))
+		assert.Eventually(t, func() bool {
+			return !nr.renewing.Load()
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
 func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
 	md := func(dbPath string) nameresolution.Metadata {
 		return nameresolution.Metadata{

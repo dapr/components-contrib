@@ -20,33 +20,40 @@ const components = {
     },
     'binarystore.azure.datalake': {
         conformance: true,
-        requiredSecrets: [
-            'AzureBlobStorageAccount',
-            'AzureBlobStorageAccessKey',
-        ],
+        requiredSecrets: ['AzureResourceGroupName'],
+        conformanceSetup: 'conformance-binarystore.azure.datalake-setup.sh',
+        conformanceDestroy: 'conformance-binarystore.azure.datalake-destroy.sh',
         sourcePkg: ['binarystore/azure/datalake', 'common/component/azure/datalake'],
     },
     'binarystore.aws.s3': {
         conformance: true,
         requireAWSCredentials: true,
-        requiredSecrets: ['AWSS3Bucket'],
+        requireTerraform: true,
+        conformanceSetup: 'conformance-binarystore.aws.s3-setup.sh',
+        conformanceDestroy: 'conformance-binarystore.aws.s3-destroy.sh',
         sourcePkg: ['binarystore/aws/s3', 'common/aws'],
     },
     'binarystore.gcp.bucket': {
         conformance: true,
         requireGCPCredentials: true,
-        requiredSecrets: ['GCPBucket'],
+        requireTerraform: true,
+        conformanceSetup: 'conformance-binarystore.gcp.bucket-setup.sh',
+        conformanceDestroy: 'conformance-binarystore.gcp.bucket-destroy.sh',
         sourcePkg: ['binarystore/gcp/bucket'],
     },
-    'binarystore.oci.objectstorage': {
+    // This test is disabled because CI has no Oracle Cloud tenancy.
+    // The OCIConfigFile and OCICompartmentOCID secrets are not in the CI key vault,
+    // and the workflow does not write the private key file that the OCI config refers to.
+    /*'binarystore.oci.objectstorage': {
         conformance: true,
         requiredSecrets: [
             'OCIConfigFile',
             'OCICompartmentOCID',
-            'OCIBucketName',
         ],
+        conformanceSetup: 'conformance-binarystore.oci.objectstorage-setup.sh',
+        conformanceDestroy: 'conformance-binarystore.oci.objectstorage-destroy.sh',
         sourcePkg: ['binarystore/oci/objectstorage'],
-    },
+    },*/
     // requireDocker excludes cloud-scheduled runs.
     'bindings.aws.s3': {
         certification: true,
@@ -548,6 +555,10 @@ const components = {
         conformance: true,
         certification: true,
         conformanceSetup: 'docker-compose.sh rabbitmq',
+    },
+    'pubsub.redis': {
+        certification: true,
+        sourcePkg: ['pubsub/redis', 'common/component/redis'],
     },
     'pubsub.redis.v6': {
         conformance: true,

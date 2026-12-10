@@ -29,8 +29,8 @@ import (
 // It is part of the stored format, so it must not change. A writer cannot
 // find a scope with the hash of the scope of another writer, so it cannot
 // fill the index range of that scope with its own rows. ListWorkflows also
-// checks that a key starts with the scope, so a row of another scope with
-// the same hash is never returned.
+// checks that a key starts with the scope, so it returns only keys that a
+// writer of the scope could have saved.
 func workflowScopeHash(scope string) int64 {
 	sum := sha256.Sum256([]byte(scope))
 	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // the bits are the hash

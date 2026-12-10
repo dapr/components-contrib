@@ -18,6 +18,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,12 +40,18 @@ var ErrNoHost = errors.New("no host found with the given ID")
 // Internally-used error to indicate the registration was lost
 var errRegistrationLost = errors.New("host registration lost")
 
+// cleanupSafetyMargin is added to the clean-up threshold on top of UpdateInterval + Timeout.
+// It keeps a host whose renewal is still in progress when the clean-up runs.
+// last_update has a resolution of one second, so one second is enough.
+const cleanupSafetyMargin = time.Second
+
 type resolver struct {
 	logger         logger.Logger
 	metadata       sqliteMetadata
 	db             *sql.DB
 	gc             commonsql.GarbageCollector
 	registrationID string
+	renewing       atomic.Bool
 	closed         atomic.Bool
 	closeCh        chan struct{}
 	wg             sync.WaitGroup
@@ -58,12 +66,20 @@ func NewResolver(logger logger.Logger) nameresolution.Resolver {
 }
 
 // Init initializes the name resolver.
-func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
+func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) (err error) {
 	if s.closed.Load() {
 		return errors.New("component is closed")
 	}
 
-	err := s.metadata.InitWithMetadata(md)
+	// The runtime does not call Close when Init fails.
+	// Release anything acquired before the error (DB connection, GC).
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+
+	err = s.metadata.InitWithMetadata(md)
 	if err != nil {
 		return err
 	}
@@ -121,14 +137,19 @@ func (s *resolver) initGC() (err error) {
 				VALUES ('nr-last-cleanup', CURRENT_TIMESTAMP)
 				ON CONFLICT (key)
 				DO UPDATE SET value = CURRENT_TIMESTAMP
-					WHERE unixepoch(CURRENT_TIMESTAMP) - unixepoch(value)  > ?;`,
+					-- unixepoch returns seconds; the garbage collector passes the interval in milliseconds
+					WHERE (unixepoch(CURRENT_TIMESTAMP) - unixepoch(value)) * 1000 > ?;`,
 				s.metadata.MetadataTableName,
 			), arg
 		},
+		// ResolveID already ignores hosts older than UpdateInterval.
+		// The extra Timeout + cleanupSafetyMargin keeps a host whose renewal is still in progress.
 		DeleteExpiredValuesQuery: fmt.Sprintf(
-			`DELETE FROM %s WHERE unixepoch(CURRENT_TIMESTAMP) - last_update < %d`,
+			`DELETE FROM %s WHERE unixepoch(CURRENT_TIMESTAMP) - last_update >= %d`,
 			s.metadata.TableName,
-			int(s.metadata.UpdateInterval.Seconds()),
+			int(s.metadata.UpdateInterval.Seconds())+
+				int(math.Ceil(s.metadata.Timeout.Seconds()))+
+				int(cleanupSafetyMargin/time.Second),
 		),
 		CleanupInterval: s.metadata.CleanupInterval,
 		DB:              commonsql.AdaptDatabaseSQLConn(s.db),
@@ -143,7 +164,7 @@ func (s *resolver) registerHost(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate registration ID: %w", err)
 	}
-	s.registrationID = u.String()
+	registrationID := u.String()
 
 	queryCtx, queryCancel := context.WithTimeout(ctx, s.metadata.Timeout)
 	defer queryCancel()
@@ -153,11 +174,14 @@ func (s *resolver) registerHost(ctx context.Context) error {
 	// TODO: Add support for namespacing. See https://github.com/dapr/components-contrib/issues/3179
 	_, err = s.db.ExecContext(queryCtx,
 		fmt.Sprintf("REPLACE INTO %s (registration_id, address, app_id, namespace, last_update) VALUES (?, ?, ?, ?, unixepoch(CURRENT_TIMESTAMP))", s.metadata.TableName),
-		s.registrationID, s.metadata.GetAddress(), s.metadata.appID, "",
+		registrationID, s.metadata.GetAddress(), s.metadata.appID, "",
 	)
 	if err != nil {
 		return fmt.Errorf("failed to register host: %w", err)
 	}
+
+	// Set only on success, so Close does not try to deregister a host that was never registered
+	s.registrationID = registrationID
 
 	return nil
 }
@@ -169,11 +193,16 @@ func (s *resolver) renewRegistration() {
 
 	addr := s.metadata.GetAddress()
 
-	// Update every UpdateInterval - Timeout (+ 1 second buffer)
+	// Update every UpdateInterval - Timeout
 	// This is because the record has to be updated every UpdateInterval, but we allow up to "timeout" for it to be performed
+	// The "- 1" subtracts one nanosecond, which only keeps the period strictly below UpdateInterval - Timeout
+	// Validation requires UpdateInterval - Timeout >= 1s, so the period is always positive
 	d := s.metadata.UpdateInterval - s.metadata.Timeout - 1
 	s.logger.Debugf("Started renewing host registration in background with interval %v", s.metadata.UpdateInterval)
-	t := time.NewTicker(d)
+
+	// Sidecars that share a database and start together would otherwise renew at the same time
+	// The first renewal is moved earlier by a random amount, which spreads the writes and never shortens the margin before expiry
+	t := time.NewTimer(firstRenewalDelay(d))
 	defer t.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -187,25 +216,49 @@ func (s *resolver) renewRegistration() {
 			return
 
 		case <-t.C:
-			// Renew on the ticker
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				err := s.doRenewRegistration(ctx, addr)
-				if err != nil {
-					// Log errors
-					s.logger.Errorf("Failed to update host registration: %v", err)
-
-					if errors.Is(err, errRegistrationLost) {
-						// This means that our registration has been taken over by another host
-						// It should never happen unless there's something really bad going on
-						// Panicking here to force a restart of Dapr
-						s.logger.Fatalf("Host registration lost")
-					}
-				}
-			}()
+			// Renew on the timer
+			t.Reset(d)
+			s.startRenewal(ctx, addr)
 		}
 	}
+}
+
+// firstRenewalDelay returns a random delay in [d/2, d] for the first renewal
+func firstRenewalDelay(d time.Duration) time.Duration {
+	if d/2 <= 0 {
+		return d
+	}
+	return d - rand.N(d/2+1) //nolint:gosec // Jitter does not need a secure random source
+}
+
+// startRenewal renews the registration in a background goroutine
+// It does nothing and returns false if the previous renewal is still running
+// The period (UpdateInterval - Timeout) can be shorter than Timeout, so a slow renewal can still be running at the next tick
+func (s *resolver) startRenewal(ctx context.Context, addr string) bool {
+	if !s.renewing.CompareAndSwap(false, true) {
+		s.logger.Debug("Skipped host registration renewal: the previous renewal is still running")
+		return false
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.renewing.Store(false)
+
+		err := s.doRenewRegistration(ctx, addr)
+		if err != nil {
+			// Log errors
+			s.logger.Errorf("Failed to update host registration: %v", err)
+
+			if errors.Is(err, errRegistrationLost) {
+				// This means that our registration has been taken over by another host
+				// It should never happen unless there's something really bad going on
+				// Panicking here to force a restart of Dapr
+				s.logger.Fatalf("Host registration lost")
+			}
+		}
+	}()
+	return true
 }
 
 func (s *resolver) doRenewRegistration(ctx context.Context, addr string) error {

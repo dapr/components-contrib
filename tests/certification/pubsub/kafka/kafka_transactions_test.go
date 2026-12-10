@@ -177,7 +177,7 @@ func TestKafkaTransactions(t *testing.T) {
 		Step(dockercompose.Run(clusterName, dockerComposeYAML)).
 		Step("wait for broker sockets", network.WaitForAddresses(5*time.Minute, brokers...)).
 		Step("wait", flow.Sleep(5*time.Second)).
-		Step("wait for kafka readiness", waitForKafkaReadiness("test-consumer")).
+		Step("wait for kafka readiness", waitForKafkaReadiness(brokers, "test-consumer")).
 		//
 		// Scenario 1: transactional bulk publish is atomic. A batch with an
 		// oversized entry fails as a whole: entries sent before the failure

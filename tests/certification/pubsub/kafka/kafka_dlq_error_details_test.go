@@ -224,7 +224,7 @@ func TestKafkaDlqErrorDetails(t *testing.T) {
 		Step("wait for broker sockets",
 			network.WaitForAddresses(5*time.Minute, brokers...)).
 		Step("wait", flow.Sleep(5*time.Second)).
-		Step("wait for kafka readiness", waitForKafkaReadiness("test-consumer-dlq-err")).
+		Step("wait for kafka readiness", waitForKafkaReadiness(brokers, "test-consumer-dlq-err")).
 		Step("start "+appIDDlqErr, startApp, stopApp).
 		Step(sidecar.Run(sidecarNameDlqErr, sidecarOptions...)).
 		Step("publish CloudEvent message the app drops with details", publishCE).

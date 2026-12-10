@@ -176,7 +176,7 @@ func TestKafkaExhaustedRetriesCommitOffset(t *testing.T) {
 		Step("wait for broker sockets",
 			network.WaitForAddresses(5*time.Minute, brokers...)).
 		Step("wait", flow.Sleep(5*time.Second)).
-		Step("wait for kafka readiness", waitForKafkaReadiness("test-consumer-exhausted")).
+		Step("wait for kafka readiness", waitForKafkaReadiness(brokers, "test-consumer-exhausted")).
 		//
 		Step(app.Run(appIDExhausted, fmt.Sprintf(":%d", exhaustedAppPort), application)).
 		Step(sidecar.Run(sidecarNameExhausted, sidecarOptions()...)).

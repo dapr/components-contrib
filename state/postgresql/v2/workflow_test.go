@@ -22,6 +22,6 @@ import (
 // The hash is part of the stored format: a change would hide the rows saved
 // before it.
 func TestWorkflowScopeHash(t *testing.T) {
-	assert.Equal(t, int64(-3750763034362895579), workflowScopeHash(""), "the FNV-1a offset basis")
-	assert.Equal(t, int64(-526122190659849979), workflowScopeHash("app||dapr.internal.default.app.workflow||"))
+	assert.Equal(t, int64(-2039914840885289964), workflowScopeHash(""), "e3b0c44298fc1c14, the start of the SHA-256 of nothing")
+	assert.Equal(t, int64(-6208958488632837418), workflowScopeHash("app||dapr.internal.default.app.workflow||"))
 }

@@ -15,7 +15,8 @@ package postgresql
 
 import (
 	"context"
-	"hash/fnv"
+	"crypto/sha256"
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"time"
@@ -24,14 +25,15 @@ import (
 )
 
 // workflowScopeHash is the hash of a scope that the indexes of the workflow
-// index table hold: FNV-1a, 64 bits. It is part of the stored format, so it
-// must not change. ListWorkflows also checks that a key starts with the
-// scope, so two scopes with the same hash do not mix: a page can then have
-// fewer keys than its size.
+// index table hold: the first 8 bytes of its SHA-256, as a big-endian int64.
+// It is part of the stored format, so it must not change. A writer cannot
+// find a scope with the hash of the scope of another writer, so it cannot
+// fill the index range of that scope with its own rows. ListWorkflows also
+// checks that a key starts with the scope, so a row of another scope with
+// the same hash is never returned.
 func workflowScopeHash(scope string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(scope))
-	return int64(h.Sum64()) //nolint:gosec // the bits are the hash
+	sum := sha256.Sum256([]byte(scope))
+	return int64(binary.BigEndian.Uint64(sum[:8])) //nolint:gosec // the bits are the hash
 }
 
 // ListWorkflows implements state.WorkflowLister on the indexes of the

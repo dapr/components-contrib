@@ -53,10 +53,6 @@ type PostgreSQL struct {
 
 	gc sqlinternal.GarbageCollector
 
-	// maxWorkflowEntry is the most bytes of scope and key of a row with
-	// workflow attributes (see workflowEntryLimit).
-	maxWorkflowEntry int
-
 	enableAzureAD bool
 	enableAWSIAM  bool
 }
@@ -149,8 +145,6 @@ func (p *PostgreSQL) Init(ctx context.Context, meta state.Metadata) (err error) 
 	if err != nil {
 		return err
 	}
-
-	p.maxWorkflowEntry = p.workflowEntryLimit(ctx)
 
 	if p.metadata.CleanupInterval != nil {
 		gc, err := sqlinternal.ScheduleGarbageCollector(sqlinternal.GCOptions{
@@ -334,7 +328,10 @@ WHERE r.key = t.key
 		// Migration 3: the workflow attributes of the state rows that have
 		// them. The table starts empty, so this reads no state row. A
 		// delete of a state row, the cleanup of expired rows included,
-		// removes its attributes by the cascade. The times are Unix
+		// removes its attributes by the cascade. The indexes hold a hash of
+		// the scope, not the scope: an index entry has a size limit (about
+		// 2.7 KB on 8 KB pages), and the key already starts with the scope.
+		// The times are Unix
 		// nanoseconds (state.WorkflowUnixNanos): a timestamp column keeps
 		// microseconds, and a bound inside a microsecond would compare wrong.
 		func(ctx context.Context) error {
@@ -357,16 +354,16 @@ WHERE r.key = t.key
 			_, err = p.db.Exec(ctx, fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS %[1]s (
   key text NOT NULL PRIMARY KEY REFERENCES %[2]s (key) ON DELETE CASCADE,
-  scope text NOT NULL,
+  scope_hash bigint NOT NULL,
   status integer NOT NULL,
   created_at bigint,
   completed_at bigint
 );
 
-CREATE INDEX ON %[1]s (scope, status, key) INCLUDE (created_at, completed_at);
-CREATE INDEX ON %[1]s (scope, key) INCLUDE (status, created_at, completed_at);
-CREATE INDEX ON %[1]s (scope, created_at, key) INCLUDE (status, completed_at);
-CREATE INDEX ON %[1]s (scope, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
+CREATE INDEX ON %[1]s (scope_hash, status, key) INCLUDE (created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, key) INCLUDE (status, created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, created_at, key) INCLUDE (status, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
 `, wfTable, stateTable))
 			if err != nil {
 				return fmt.Errorf("failed to create workflow index table: '%s', %w", wfTable, err)
@@ -493,41 +490,24 @@ WHERE
 	}
 
 	// The workflow attributes are written in the same statement as the row,
-	// so a single set is atomic too. A set without attributes leaves those of
-	// a live row. The statement returns the rows the state query wrote, so
-	// RowsAffected counts them. Every WITH clause returns a column, which
-	// CockroachDB requires.
+	// so a single set is atomic too. A set without attributes runs the state
+	// query alone and leaves those of the row. The statement returns the rows
+	// the state query wrote, so RowsAffected counts them. Every WITH clause
+	// returns a column, which CockroachDB requires.
 	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
-	if wf != nil && len(wf.Scope)+len(req.Key) > p.maxWorkflowEntry {
-		// A B-tree entry has a size limit (about 2.7 KB on 8 KB pages), and
-		// the indexes of the side table hold the scope and the key. The save
-		// must not fail for the attributes, so a key this long has none.
-		wf = nil
-	}
 	if wf != nil {
 		n := len(params)
 		query = `WITH s AS (` + strings.TrimRight(strings.TrimSpace(query), ";") + ` RETURNING key), w AS (
-INSERT INTO ` + p.metadata.TableName(pgTableWorkflowIndex) + ` (key, scope, status, created_at, completed_at)
+INSERT INTO ` + p.metadata.TableName(pgTableWorkflowIndex) + ` (key, scope_hash, status, created_at, completed_at)
 SELECT key, $` + strconv.Itoa(n+1) + `, $` + strconv.Itoa(n+2) + `, $` + strconv.Itoa(n+3) + `::bigint, $` + strconv.Itoa(n+4) + `::bigint FROM s
 ON CONFLICT (key) DO UPDATE SET
-  scope = EXCLUDED.scope,
+  scope_hash = EXCLUDED.scope_hash,
   status = EXCLUDED.status,
   created_at = EXCLUDED.created_at,
   completed_at = EXCLUDED.completed_at
 RETURNING key)
 SELECT key FROM s`
-		params = append(params, wf.Scope, wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
-	} else if !req.HasETag() {
-		// The upsert makes a new row of an expired one that the cleanup has
-		// not deleted yet. Its attributes go with it, as with a delete, so the
-		// new row does not show those of the old one. An update with an etag
-		// never writes an expired row.
-		query = `WITH d AS (
-DELETE FROM ` + p.metadata.TableName(pgTableWorkflowIndex) + ` w
-USING ` + p.metadata.TableName(pgTableState) + ` x
-WHERE w.key = $1 AND x.key = $1 AND x.expires_at IS NOT NULL AND x.expires_at < now()
-RETURNING w.key), s AS (` + strings.TrimRight(strings.TrimSpace(query), ";") + ` RETURNING key)
-SELECT key FROM s`
+		params = append(params, workflowScopeHash(wf.Scope), wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
 	}
 
 	result, err := db.Exec(parentCtx, query, params...)

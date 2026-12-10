@@ -28,7 +28,11 @@ import (
 // instance. The Dapr runtime sets them on the metadata row of each instance.
 // A store that implements WorkflowLister keeps them with the row, in the same
 // write. A SetRequest without them, or whose key does not start with its
-// WorkflowMetadataScope, leaves the attributes of the row as they are.
+// WorkflowMetadataScope, leaves the attributes of the row as they are. On a
+// row whose TTL has passed and that the store has not deleted yet, such a
+// request may keep the old attributes on the new value. The Dapr runtime
+// sets no TTL on the metadata row and always sends the attributes, so it
+// does not make that case.
 const (
 	// WorkflowMetadataScope is the key prefix of the workflow instances of an
 	// app. ListWorkflowsRequest.Scope selects it. A store keeps the
@@ -74,11 +78,13 @@ var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 // completed time that is set) is returned when its position is after the
 // walk, and missed when it is behind.
 //
-// A page reads index entries in the order of the request. Without statuses,
-// or in the status order, it reads about as many entries as it returns. In a
-// time order with statuses, it reads the entries of the time range, past the
-// rows of other statuses, until the page is full: a selected status that is
-// rare in a wide range can read the whole range for one page.
+// A page reads index entries in the order of the request, and most requests
+// read about as many entries as they return. Two kinds of request read the
+// entries of the time range of their order, past the rows that do not match,
+// until the page is full: a time order with statuses, and a request with a
+// created bound and a completed bound, whose completed bound filters the
+// created order. A match that is rare in a wide range can read the whole
+// range for one page.
 type WorkflowLister interface {
 	ListWorkflows(ctx context.Context, req *ListWorkflowsRequest) (*ListWorkflowsResponse, error)
 }

@@ -14,44 +14,14 @@ limitations under the License.
 package postgresql
 
 import (
-	"errors"
 	"testing"
 
-	pgxmock "github.com/pashagolub/pgxmock/v2"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
-func TestWorkflowEntryLimit(t *testing.T) {
-	tests := map[string]struct {
-		expect func(pgxmock.PgxPoolIface)
-		want   int
-	}{
-		"reported block size": {
-			expect: func(db pgxmock.PgxPoolIface) {
-				db.ExpectQuery(`SHOW block_size`).WillReturnRows(pgxmock.NewRows([]string{"block_size"}).AddRow("16384"))
-			},
-			want: 4096,
-		},
-		"no block_size setting, as on CockroachDB": {
-			expect: func(db pgxmock.PgxPoolIface) {
-				db.ExpectQuery(`SHOW block_size`).WillReturnError(errors.New(`unrecognized configuration parameter "block_size"`))
-			},
-			want: 2048,
-		},
-		"block size that is not a number": {
-			expect: func(db pgxmock.PgxPoolIface) {
-				db.ExpectQuery(`SHOW block_size`).WillReturnRows(pgxmock.NewRows([]string{"block_size"}).AddRow("8kB"))
-			},
-			want: 2048,
-		},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			p, db := newETagMock(t)
-			tc.expect(db)
-			assert.Equal(t, tc.want, p.workflowEntryLimit(t.Context()))
-			require.NoError(t, db.ExpectationsWereMet())
-		})
-	}
+// The hash is part of the stored format: a change would hide the rows saved
+// before it.
+func TestWorkflowScopeHash(t *testing.T) {
+	assert.Equal(t, int64(-3750763034362895579), workflowScopeHash(""), "the FNV-1a offset basis")
+	assert.Equal(t, int64(-526122190659849979), workflowScopeHash("app||dapr.internal.default.app.workflow||"))
 }

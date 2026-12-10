@@ -207,14 +207,12 @@ func (r workflowRow) position(order state.WorkflowOrder) state.WorkflowPosition 
 // the page. A request with a time bound and statuses reads the index entries
 // of the time range until the page is full: the status is the last key of
 // the time indexes, so the entries of other statuses are skipped in the
-// index, without reading their documents.
+// index, without reading their documents. A request with a created bound and
+// a completed bound reads the documents of the created range until the page
+// is full: the created index does not hold the completed time.
 func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
-	}
-	if !m.wfIndexReady.Load() {
-		m.ensureWorkflowIndex()
-		return nil, state.ErrWorkflowListNotReady
 	}
 	order := req.Order()
 	var after *state.WorkflowPosition
@@ -223,6 +221,10 @@ func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsReq
 		if after, err = order.ParseToken(*req.ContinuationToken); err != nil {
 			return nil, err
 		}
+	}
+	if !m.wfIndexReady.Load() {
+		m.ensureWorkflowIndex()
+		return nil, state.ErrWorkflowListNotReady
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, m.operationTimeout)

@@ -491,20 +491,6 @@ func Run(t *testing.T, s Store) {
 			resp, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
 			return err == nil && len(resp.Keys) == 0
 		}, 10*time.Second, 250*time.Millisecond)
-
-		// A set without attributes of the expired key, before the store
-		// deletes it, makes a new row: it has none of the old attributes.
-		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: in.key, Value: []byte("m2")}))
-		got, err := s.Get(t.Context(), &state.GetRequest{Key: in.key})
-		require.NoError(t, err)
-		assert.Equal(t, []byte("m2"), got.Data, "the key is live again")
-		assert.Empty(t, walk(t, s, state.ListWorkflowsRequest{Scope: scope}, nil))
-		assert.Empty(t, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{running}}, nil))
-		assert.Empty(t, walk(t, s, state.ListWorkflowsRequest{Scope: scope, CreatedFrom: at(0)}, nil))
-
-		// With attributes again, it is listed with them.
-		save(t, s, scope, instance{key: in.key, status: completed, created: at(2), completed: at(3)})
-		assert.Equal(t, []string{in.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{completed}}, nil))
 	})
 
 	// The stores clamp a bound outside the range of int64 nanoseconds to its

@@ -15,6 +15,7 @@ package postgresql
 
 import (
 	"context"
+	"hash/fnv"
 	"strconv"
 	"strings"
 	"time"
@@ -22,39 +23,29 @@ import (
 	"github.com/dapr/components-contrib/state"
 )
 
-// defaultBlockSize is the page size of a default PostgreSQL build.
-const defaultBlockSize = 8192
-
-// workflowEntryLimit returns the most bytes of scope and key of a row with
-// workflow attributes. A B-tree entry holds at most about a third of a page
-// (2704 bytes on the default 8 KB pages); a quarter of the page leaves room
-// for the rest of the entry. A database that does not report its block size
-// (CockroachDB has no block_size setting) gets the limit of the default one.
-func (p *PostgreSQL) workflowEntryLimit(ctx context.Context) int {
-	ctx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
-	defer cancel()
-	var blockSize string
-	if err := p.db.QueryRow(ctx, "SHOW block_size").Scan(&blockSize); err != nil {
-		p.logger.Warnf("Failed to read the block size, using %d: %v", defaultBlockSize, err)
-		return defaultBlockSize / 4
-	}
-	n, err := strconv.Atoi(blockSize)
-	if err != nil || n <= 0 {
-		p.logger.Warnf("Invalid block size %q, using %d", blockSize, defaultBlockSize)
-		return defaultBlockSize / 4
-	}
-	return n / 4
+// workflowScopeHash is the hash of a scope that the indexes of the workflow
+// index table hold: FNV-1a, 64 bits. It is part of the stored format, so it
+// must not change. ListWorkflows also checks that a key starts with the
+// scope, so two scopes with the same hash do not mix: a page can then have
+// fewer keys than its size.
+func workflowScopeHash(scope string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(scope))
+	return int64(h.Sum64()) //nolint:gosec // the bits are the hash
 }
 
 // ListWorkflows implements state.WorkflowLister on the indexes of the
-// workflow index table: (scope, created_at, key) and (scope, completed_at,
-// key) for a request with a time bound, (scope, status, key) for a request
-// with statuses only, and (scope, key) for a request without either. Each
+// workflow index table: (scope_hash, created_at, key) and
+// (scope_hash, completed_at, key) for a request with a time bound,
+// (scope_hash, status, key) for a request with statuses only, and
+// (scope_hash, key) for a request without either. Each
 // query reads the index in its order, one status at a time in the status
 // order, and stops after the page. A request with a time bound and statuses
 // reads the index entries of the time range until the page is full: the
 // status is an INCLUDE column of the time indexes, so the entries of other
-// statuses are skipped in the index. It looks up each row in the state table to
+// statuses are skipped in the index. A request with a created bound and a
+// completed bound reads the index entries of the created range the same way,
+// on the completed time, an INCLUDE column too. It looks up each row in the state table to
 // skip expired rows. The lookup is LATERAL with a LIMIT so that the plan is a
 // nested loop: a plain join can become a merge join that reads the state
 // table from its start, so a deep page would cost its depth.
@@ -118,20 +109,24 @@ func (p *PostgreSQL) ListWorkflows(ctx context.Context, req *state.ListWorkflows
 		resp.ContinuationToken = &tok
 	}
 	for _, r := range rows {
-		resp.Keys = append(resp.Keys, r.Key)
+		// A row of another scope with the same hash. The check is here and
+		// not in the query, so that the planner reads the index in order.
+		if strings.HasPrefix(r.Key, req.Scope) {
+			resp.Keys = append(resp.Keys, r.Key)
+		}
 	}
 	return resp, nil
 }
 
 // listWorkflowRows reads up to limit rows (0: no limit) after the position
 // after, in order. In the status order it reads the rows of status, in key
-// order, on the index (scope, status, key). In a time order it reads the rows
+// order, on the index (scope_hash, status, key). In a time order it reads the rows
 // of the time range in (time, key) order, on the index of the time, and the
 // statuses of req filter them. In the key order it reads on the index
-// (scope, key).
+// (scope_hash, key).
 func (p *PostgreSQL) listWorkflowRows(ctx context.Context, req *state.ListWorkflowsRequest, order state.WorkflowOrder, status *int32, after *state.WorkflowPosition, limit int) ([]state.WorkflowPosition, error) {
-	where := []string{"w.scope = $1"}
-	args := []any{req.Scope}
+	where := []string{"w.scope_hash = $1"}
+	args := []any{workflowScopeHash(req.Scope)}
 	arg := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))

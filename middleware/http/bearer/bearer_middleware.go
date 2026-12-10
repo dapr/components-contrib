@@ -21,10 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lestrrat-go/httprc"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/httprc/v3"
+	"github.com/lestrrat-go/httprc/v3/errsink"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 
 	"github.com/dapr/components-contrib/common/httputils"
 	contribMetadata "github.com/dapr/components-contrib/metadata"
@@ -72,20 +73,31 @@ func (m *Middleware) GetHandler(ctx context.Context, metadata middleware.Metadat
 	}
 
 	// Create a JWKS cache that is refreshed automatically
-	cache := jwk.NewCache(ctx,
-		jwk.WithErrSink(httprc.ErrSinkFunc(func(err error) {
+	resource, err := httprc.NewResource[jwk.Set](meta.JWKSURL, jwk.Transformer{},
+		httprc.WithMinInterval(minRefreshInterval),
+		httprc.WithHTTPClient(http.DefaultClient),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create JWKS resource: %w", err)
+	}
+	// Push the first background fetch out, so the Refresh below is the only request at startup and returns its error
+	resource.SetNext(time.Now().Add(minRefreshInterval))
+
+	cache, err := httprc.NewClient(
+		httprc.WithErrorSink(errsink.NewFunc(func(_ context.Context, err error) {
 			m.logger.Warnf("Error while refreshing JWKS cache: %v", err)
 		})),
-	)
-	err = cache.Register(meta.JWKSURL,
-		jwk.WithMinRefreshInterval(minRefreshInterval),
-	)
+	).Start(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start JWKS cache: %w", err)
+	}
+	err = cache.Add(ctx, resource, httprc.WithWaitReady(false))
 	if err != nil {
 		return nil, fmt.Errorf("failed to register JWKS cache: %w", err)
 	}
 
 	// Fetch the JWKS right away to start, so we can check it's valid and populate the cache
-	_, err = cache.Refresh(ctx, meta.JWKSURL)
+	err = cache.Refresh(ctx, meta.JWKSURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
 	}
@@ -103,14 +115,14 @@ func (m *Middleware) GetHandler(ctx context.Context, metadata middleware.Metadat
 				return
 			}
 
-			keyset, err := cache.Get(r.Context(), meta.JWKSURL)
-			if err != nil {
-				m.logger.Errorf("Failed to retrieve JWKS cache: %v", err)
+			keyset := resource.Resource()
+			if keyset == nil {
+				m.logger.Error("Failed to retrieve JWKS cache")
 				httputils.RespondWithError(w, http.StatusInternalServerError)
 				return
 			}
 
-			_, err = jwt.Parse([]byte(rawToken),
+			_, err := jwt.Parse([]byte(rawToken),
 				jwt.WithContext(r.Context()),
 				jwt.WithAcceptableSkew(allowedClockSkew),
 				jwt.WithKeySet(keyset, jws.WithInferAlgorithmFromKey(true)),

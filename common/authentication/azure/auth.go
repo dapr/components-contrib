@@ -196,7 +196,7 @@ func (c *imdsProbeCredential) GetToken(ctx context.Context, opts policy.TokenReq
 	select {
 	case <-c.done:
 	case <-ctx.Done():
-		return azcore.AccessToken{}, ctx.Err()
+		return azcore.AccessToken{}, fmt.Errorf("managed identity: waiting for IMDS probe: %w", ctx.Err())
 	}
 	if c.onVM {
 		return c.cred.GetToken(ctx, opts)
@@ -302,7 +302,7 @@ func (s EnvironmentSettings) GetTokenCredential() (azcore.TokenCredential, error
 	if len(creds) == 0 {
 		return nil, fmt.Errorf("no suitable token provider for Azure AD; errors: %w", errors.Join(errs...))
 	}
-	// The ChainedTokenCredential executes the auth methods (with their given timeouts) in order. No execution occurs before this method.
+	// The ChainedTokenCredential executes the auth methods (with their given timeouts) in order. No token request occurs before this method (only the background IMDS reachability probe).
 	// As such there is no option to run the auth methods in parallel.
 	// It would be ideal if the Azure SDK for Go team could support a parallel execution option.
 	return azidentity.NewChainedTokenCredential(creds, nil)

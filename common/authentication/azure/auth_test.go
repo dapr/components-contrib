@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -351,4 +352,80 @@ func TestFallbackToCLI(t *testing.T) {
 	} else {
 		t.Skip("Skipping test as Azure CLI is not installed or logged in. This test would fall through to MSI which is not available in the test environment.")
 	}
+}
+
+type fakeTokenCredential struct {
+	delay time.Duration
+}
+
+func (f fakeTokenCredential) GetToken(ctx context.Context, _ policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	select {
+	case <-time.After(f.delay):
+		return azcore.AccessToken{Token: "token"}, nil
+	case <-ctx.Done():
+		return azcore.AccessToken{}, ctx.Err()
+	}
+}
+
+func setIMDSProbe(t *testing.T, probe func() bool) {
+	orig := imdsProbe
+	imdsProbe = probe
+	t.Cleanup(func() { imdsProbe = orig })
+}
+
+func TestGetTokenCredentialDoesNotWaitForIMDSProbe(t *testing.T) {
+	t.Setenv(identityEndpoint, "")
+	t.Setenv(arcIMDSEndpoint, "")
+	t.Setenv(msiEndpoint, "")
+	release := make(chan struct{})
+	defer close(release)
+	setIMDSProbe(t, func() bool {
+		<-release
+		return false
+	})
+
+	settings, err := NewEnvironmentSettings(map[string]string{})
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := settings.GetTokenCredential()
+		assert.NoError(t, err)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("GetTokenCredential blocked on the IMDS probe")
+	}
+}
+
+func TestIMDSProbeCredential(t *testing.T) {
+	slow := fakeTokenCredential{delay: 200 * time.Millisecond}
+
+	t.Run("not a VM: timeout applies", func(t *testing.T) {
+		setIMDSProbe(t, func() bool { return false })
+		_, err := newIMDSProbeCredential(slow, 50*time.Millisecond).GetToken(t.Context(), policy.TokenRequestOptions{})
+		require.EqualError(t, err, "managed identity")
+	})
+
+	t.Run("VM with managed identity: no timeout", func(t *testing.T) {
+		setIMDSProbe(t, func() bool { return true })
+		tk, err := newIMDSProbeCredential(slow, 50*time.Millisecond).GetToken(t.Context(), policy.TokenRequestOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "token", tk.Token)
+	})
+
+	t.Run("waiting for the probe honors the context", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		setIMDSProbe(t, func() bool {
+			<-release
+			return true
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := newIMDSProbeCredential(slow, time.Second).GetToken(ctx, policy.TokenRequestOptions{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }

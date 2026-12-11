@@ -324,6 +324,61 @@ WHERE r.key = t.key
 
 			return nil
 		},
+
+		// Migration 3: the workflow attributes of the state rows that have
+		// them. The table starts empty, so this reads no state row. A
+		// delete of a state row, the cleanup of expired rows included,
+		// removes its attributes by the cascade. The indexes hold a hash of
+		// the scope, not the scope: an index entry has a size limit (about
+		// 2.7 KB on 8 KB pages), and the key already starts with the scope.
+		// Each index has a twin with the name after the scope hash, for a
+		// request with a name. The name is short (state.WorkflowMaxNameLen),
+		// and doSet writes no attributes for a longer name and key than
+		// workflowMaxNameKeyLen.
+		// The times are Unix
+		// nanoseconds (state.WorkflowUnixNanos): a timestamp column keeps
+		// microseconds, and a bound inside a microsecond would compare wrong.
+		func(ctx context.Context) error {
+			wfTable := p.metadata.TableName(pgTableWorkflowIndex)
+			// The statements below run in one Exec, which PostgreSQL runs
+			// as one transaction. The level is recorded after it, apart, so
+			// a crash in between runs this again: a table that exists
+			// already has its indexes, and creating them again would add a
+			// second set (they have no names).
+			var exists bool
+			err := p.db.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", wfTable).Scan(&exists)
+			if err != nil {
+				return fmt.Errorf("failed to check for the workflow index table: '%s', %w", wfTable, err)
+			}
+			if exists {
+				p.logger.Infof("Workflow index table '%s' exists already", wfTable)
+				return nil
+			}
+			p.logger.Infof("Creating workflow index table: '%s'", wfTable)
+			_, err = p.db.Exec(ctx, fmt.Sprintf(`
+CREATE TABLE %[1]s (
+  key text NOT NULL PRIMARY KEY REFERENCES %[2]s (key) ON DELETE CASCADE,
+  scope_hash bigint NOT NULL,
+  name text NOT NULL,
+  status integer NOT NULL,
+  created_at bigint,
+  completed_at bigint
+);
+
+CREATE INDEX ON %[1]s (scope_hash, status, key) INCLUDE (created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, key) INCLUDE (status, created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, created_at, key) INCLUDE (status, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
+CREATE INDEX ON %[1]s (scope_hash, name, status, key) INCLUDE (created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, key) INCLUDE (status, created_at, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, created_at, key) INCLUDE (status, completed_at);
+CREATE INDEX ON %[1]s (scope_hash, name, completed_at, key) INCLUDE (status, created_at) WHERE completed_at IS NOT NULL;
+`, wfTable, stateTable))
+			if err != nil {
+				return fmt.Errorf("failed to create workflow index table: '%s', %w", wfTable, err)
+			}
+			return nil
+		},
 	})
 }
 
@@ -334,6 +389,7 @@ func (p *PostgreSQL) Features() []state.Feature {
 		state.FeatureTransactional,
 		state.FeatureTTL,
 		state.FeatureKeysLike,
+		state.FeatureWorkflowList,
 	}
 }
 
@@ -440,7 +496,37 @@ SET
 WHERE
   key = $1
   AND etag = $3
-  AND (expires_at IS NULL OR expires_at >= now());`
+  AND (expires_at IS NULL OR expires_at >= now())`
+	}
+
+	// The workflow attributes are written in the same statement as the row,
+	// so a single set is atomic too. A set without attributes runs the state
+	// query alone and leaves those of the row. The statement returns the rows
+	// the state query wrote, so RowsAffected counts them. Every WITH clause
+	// returns a column, which CockroachDB requires. A save with the same
+	// attributes as the row writes no new index row.
+	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
+	if wf != nil && len(wf.Name)+len(req.Key) > workflowMaxNameKeyLen {
+		// Too long for an index entry: the save keeps the attributes of the
+		// row, as ParseWorkflowAttributes does for a malformed attribute.
+		wf = nil
+	}
+	if wf != nil {
+		n := len(params)
+		query = `WITH s AS (` + query + ` RETURNING key), w AS (
+INSERT INTO ` + p.metadata.TableName(pgTableWorkflowIndex) + ` AS wi (key, scope_hash, name, status, created_at, completed_at)
+SELECT key, $` + strconv.Itoa(n+1) + `, $` + strconv.Itoa(n+2) + `, $` + strconv.Itoa(n+3) + `, $` + strconv.Itoa(n+4) + `::bigint, $` + strconv.Itoa(n+5) + `::bigint FROM s
+ON CONFLICT (key) DO UPDATE SET
+  scope_hash = EXCLUDED.scope_hash,
+  name = EXCLUDED.name,
+  status = EXCLUDED.status,
+  created_at = EXCLUDED.created_at,
+  completed_at = EXCLUDED.completed_at
+WHERE (wi.scope_hash, wi.name, wi.status, wi.created_at, wi.completed_at)
+  IS DISTINCT FROM (EXCLUDED.scope_hash, EXCLUDED.name, EXCLUDED.status, EXCLUDED.created_at, EXCLUDED.completed_at)
+RETURNING key)
+SELECT key FROM s`
+		params = append(params, workflowScopeHash(wf.Scope), wf.Name, wf.Status, workflowNanos(wf.CreatedAt), workflowNanos(wf.CompletedAt))
 	}
 
 	result, err := db.Exec(parentCtx, query, params...)

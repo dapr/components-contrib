@@ -32,6 +32,8 @@ const (
 	FeaturePartitionKey Feature = "PARTITION_KEY"
 	// FeatureKeysLike is the feature that supports keys like list operation.
 	FeatureKeysLike Feature = "KEYS_LIKE"
+	// FeatureWorkflowList is the feature that lists workflow instances by their attributes (WorkflowLister).
+	FeatureWorkflowList Feature = "WORKFLOW_LIST"
 )
 
 // Feature names a feature that can be implemented by state store components.

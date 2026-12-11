@@ -62,6 +62,14 @@ func TestParseWorkflowAttributes(t *testing.T) {
 			key: key,
 			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: longName + "n"},
 		},
+		"name with a NUL byte": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: "a\x00b"},
+		},
+		"name with invalid UTF-8": {
+			key: key,
+			md:  map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0", WorkflowMetadataName: "a\xffb"},
+		},
 		"no times": {
 			key:  key,
 			md:   map[string]string{WorkflowMetadataScope: scope, WorkflowMetadataStatus: "0"},
@@ -149,6 +157,27 @@ func assertTime(t *testing.T, want, got *time.Time) {
 func TestListWorkflowsRequestValidate(t *testing.T) {
 	require.Error(t, (&ListWorkflowsRequest{}).Validate())
 	require.NoError(t, (&ListWorkflowsRequest{Scope: "s"}).Validate())
+}
+
+func TestListWorkflowsRequestStart(t *testing.T) {
+	for _, tok := range []*string{nil, new(string)} {
+		order, after, err := (&ListWorkflowsRequest{Scope: "s", Statuses: []int32{1}, ContinuationToken: tok}).Start()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowOrderStatus, order)
+		assert.Nil(t, after)
+	}
+
+	_, _, err := (&ListWorkflowsRequest{}).Start()
+	require.Error(t, err, "no scope")
+
+	tok := WorkflowOrderStatus.Token(WorkflowPosition{N: 1, Key: "k"})
+	order, after, err := (&ListWorkflowsRequest{Scope: "s", Statuses: []int32{1}, ContinuationToken: &tok}).Start()
+	require.NoError(t, err)
+	assert.Equal(t, WorkflowOrderStatus, order)
+	assert.Equal(t, &WorkflowPosition{N: 1, Key: "k"}, after)
+
+	_, _, err = (&ListWorkflowsRequest{Scope: "s", ContinuationToken: &tok}).Start()
+	require.Error(t, err, "a token of another order")
 }
 
 func TestListWorkflowsRequestMatches(t *testing.T) {

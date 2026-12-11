@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Metadata keys of a SetRequest that carry the attributes of a workflow
@@ -29,10 +30,10 @@ import (
 // A store that implements WorkflowLister keeps them with the row, in the same
 // write. A SetRequest without them, or whose key does not start with its
 // WorkflowMetadataScope, leaves the attributes of the row as they are. On a
-// row whose TTL has passed and that the store has not deleted yet, such a
-// request may keep the old attributes on the new value. The Dapr runtime
-// sets no TTL on the metadata row and always sends the attributes, so it
-// does not make that case.
+// row whose TTL has passed and that the store has not deleted yet, the stores
+// differ: MongoDB and PostgreSQL keep the old attributes on the new value,
+// and the in-memory store treats the row as missing and drops them. The Dapr
+// runtime sets no TTL on the metadata row, so it does not make that case.
 const (
 	// WorkflowMetadataScope is the key prefix of the workflow instances of an
 	// app. ListWorkflowsRequest.Scope selects it. A store keeps the
@@ -56,7 +57,8 @@ const WorkflowMaxNameLen = 1024
 
 // ErrWorkflowListNotReady is returned by ListWorkflows when the store cannot
 // serve the request yet, for example while it builds an index. The caller
-// tries again later.
+// tries again later. The error can also wrap the cause, such as the error of
+// the last failed index build.
 var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 
 // WorkflowLister is an optional interface of a state store that keeps the
@@ -70,6 +72,17 @@ var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 //     time, then by key. Its statuses filter the rows.
 //   - Else, a request with statuses is ordered by status, then by key.
 //   - Else, the request is ordered by key.
+//
+// The key order is the order of the store: byte order in the in-memory and
+// MongoDB stores, and the collation of the database in PostgreSQL. A
+// continuation token is valid only for the store that returned it.
+//
+// ListWorkflows returns only rows saved with attributes. A row saved before
+// the store implemented this interface has none, so it is missing from the
+// list. A row saved by an older writer, which sends no attributes, keeps the
+// attributes of its last save with them, so it can be listed with a stale
+// status or times. The caller (the Dapr runtime) must backfill the attributes
+// of such rows, and must not rely on the list until every writer sends them.
 //
 // A request with a name reads the same orders within the name: the name
 // filters the rows and does not change the order.
@@ -138,9 +151,9 @@ type WorkflowAttributes struct {
 // ParseWorkflowAttributes returns the attributes in the metadata of a
 // SetRequest of key. It returns nil when the metadata has no
 // WorkflowMetadataScope, when key does not start with it, or when an
-// attribute is malformed, a name longer than WorkflowMaxNameLen included: the
-// metadata of a request can come from an app, and the attributes must never
-// fail a save that is valid without them.
+// attribute is malformed, a name longer than WorkflowMaxNameLen or with a NUL
+// byte or invalid UTF-8 included: the metadata of a request can come from an
+// app, and the attributes must never fail a save that is valid without them.
 func ParseWorkflowAttributes(key string, md map[string]string) *WorkflowAttributes {
 	scope := md[WorkflowMetadataScope]
 	if scope == "" || !strings.HasPrefix(key, scope) {
@@ -151,7 +164,7 @@ func ParseWorkflowAttributes(key string, md map[string]string) *WorkflowAttribut
 		return nil
 	}
 	name := md[WorkflowMetadataName]
-	if len(name) > WorkflowMaxNameLen {
+	if len(name) > WorkflowMaxNameLen || !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
 		return nil
 	}
 	a := &WorkflowAttributes{Scope: scope, Name: name, Status: int32(st)}
@@ -189,6 +202,20 @@ func (r *ListWorkflowsRequest) Validate() error {
 		return errors.New("workflow list scope cannot be empty")
 	}
 	return nil
+}
+
+// Start validates r and returns its order and the position of its token. A
+// nil and an empty token both mean no position.
+func (r *ListWorkflowsRequest) Start() (WorkflowOrder, *WorkflowPosition, error) {
+	if err := r.Validate(); err != nil {
+		return 0, nil, err
+	}
+	o := r.Order()
+	if r.ContinuationToken == nil || *r.ContinuationToken == "" {
+		return o, nil, nil
+	}
+	p, err := o.ParseToken(*r.ContinuationToken)
+	return o, p, err
 }
 
 // Matches reports whether a matches the selection of r, without the scope.

@@ -16,6 +16,7 @@ package postgresql
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -112,4 +113,96 @@ func TestWorkflowListerIntegration(t *testing.T) {
 	require.NoError(t, s.db.QueryRow(t.Context(), `SELECT count(*) FROM `+s.metadata.TableName(pgTableWorkflowIndex)+` w
 WHERE NOT EXISTS (SELECT 1 FROM `+s.metadata.TableName(pgTableState)+` s WHERE s.key = w.key)`).Scan(&orphans))
 	require.Zero(t, orphans)
+
+	t.Run("a long name and key", func(t *testing.T) {
+		// text returns n random hex characters, which an index entry cannot
+		// compress.
+		text := func(n int) string {
+			b := make([]byte, (n+1)/2)
+			_, rerr := rand.Read(b)
+			require.NoError(t, rerr)
+			return hex.EncodeToString(b)[:n]
+		}
+		for i, tc := range []struct {
+			name   string
+			keyLen int
+			listed bool
+		}{
+			{name: text(state.WorkflowMaxNameLen), keyLen: workflowMaxNameKeyLen - state.WorkflowMaxNameLen, listed: true},
+			{name: text(state.WorkflowMaxNameLen), keyLen: workflowMaxNameKeyLen - state.WorkflowMaxNameLen + 1},
+			{name: text(state.WorkflowMaxNameLen), keyLen: 1700},
+			{name: "", keyLen: workflowMaxNameKeyLen, listed: true},
+			{name: "", keyLen: 2680},
+		} {
+			scope := fmt.Sprintf("app||long%d-%s||", i, text(8))
+			key := scope + text(tc.keyLen-len(scope)-len("||metadata")) + "||metadata"
+			require.Len(t, key, tc.keyLen)
+			require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v"), Metadata: map[string]string{
+				state.WorkflowMetadataScope:  scope,
+				state.WorkflowMetadataStatus: "0",
+				state.WorkflowMetadataName:   tc.name,
+			}}), "name %d bytes, key %d bytes", len(tc.name), tc.keyLen)
+			got, err := s.Get(t.Context(), &state.GetRequest{Key: key})
+			require.NoError(t, err)
+			require.Equal(t, "v", string(got.Data))
+			want := []string{}
+			if tc.listed {
+				want = []string{key}
+			}
+			resp, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope, Name: tc.name})
+			require.NoError(t, err)
+			require.Equal(t, want, resp.Keys, "name %d bytes, key %d bytes", len(tc.name), tc.keyLen)
+		}
+	})
+
+	// A save with the same attributes as the row writes no new index row:
+	// the xmin of the row stays. The state row is written, with a new ETag.
+	t.Run("a save with the same attributes keeps the index row", func(t *testing.T) {
+		const scope = "app||same||"
+		const key = scope + "a||metadata"
+		md := map[string]string{
+			state.WorkflowMetadataScope:     scope,
+			state.WorkflowMetadataStatus:    "0",
+			state.WorkflowMetadataName:      "order",
+			state.WorkflowMetadataCreatedAt: "2026-01-01T00:00:00Z",
+		}
+		xmin := func() string {
+			var x string
+			require.NoError(t, s.db.QueryRow(t.Context(), "SELECT xmin::text FROM "+s.metadata.TableName(pgTableWorkflowIndex)+" WHERE key = $1", key).Scan(&x))
+			return x
+		}
+		listed := func() []string {
+			resp, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope, Name: "order", Statuses: []int32{0}})
+			require.NoError(t, err)
+			return resp.Keys
+		}
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v1"), Metadata: md}))
+		first := xmin()
+		before, err := s.Get(t.Context(), &state.GetRequest{Key: key})
+		require.NoError(t, err)
+
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v2"), Metadata: md, ETag: before.ETag}))
+		require.Equal(t, first, xmin(), "the index row is not written again")
+		require.Equal(t, []string{key}, listed())
+		after, err := s.Get(t.Context(), &state.GetRequest{Key: key})
+		require.NoError(t, err)
+		require.Equal(t, "v2", string(after.Data))
+		require.NotEqual(t, *before.ETag, *after.ETag)
+
+		// A stale ETag still fails, with the same attributes.
+		err = s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v3"), Metadata: md, ETag: before.ETag})
+		var etagErr *state.ETagError
+		require.ErrorAs(t, err, &etagErr)
+
+		// Without an ETag, too.
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v4"), Metadata: md}))
+		require.Equal(t, first, xmin())
+		require.Equal(t, []string{key}, listed())
+
+		// A change writes the index row.
+		md[state.WorkflowMetadataStatus] = "1"
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v5"), Metadata: md}))
+		require.NotEqual(t, first, xmin())
+		require.Empty(t, listed())
+	})
 }

@@ -99,6 +99,7 @@ func (store *InMemoryStore) Features() []state.Feature {
 		state.FeatureTTL,
 		state.FeatureDeleteWithPrefix,
 		state.FeatureKeysLike,
+		state.FeatureWorkflowList,
 	}
 }
 

@@ -24,16 +24,9 @@ import (
 
 // ListWorkflows implements state.WorkflowLister with a scan of the items.
 func (store *InMemoryStore) ListWorkflows(_ context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
-	if err := req.Validate(); err != nil {
+	order, after, err := req.Start()
+	if err != nil {
 		return nil, err
-	}
-	order := req.Order()
-	var after *state.WorkflowPosition
-	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
-		var err error
-		if after, err = order.ParseToken(*req.ContinuationToken); err != nil {
-			return nil, err
-		}
 	}
 
 	store.lock.RLock()
@@ -62,7 +55,7 @@ func (store *InMemoryStore) ListWorkflows(_ context.Context, req *state.ListWork
 
 	slices.SortFunc(rows, compareWorkflowRows)
 	resp := &state.ListWorkflowsResponse{}
-	if req.PageSize > 0 && len(rows) > int(req.PageSize) {
+	if req.PageSize > 0 && uint64(len(rows)) > uint64(req.PageSize) {
 		rows = rows[:req.PageSize]
 		tok := order.Token(rows[len(rows)-1])
 		resp.ContinuationToken = &tok

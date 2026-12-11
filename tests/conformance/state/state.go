@@ -2010,6 +2010,11 @@ func ConformanceTests(t *testing.T, props map[string]string, statestore state.St
 	}
 
 	if config.HasOperation("workflowList") {
+		t.Run("WorkflowList feature present", func(t *testing.T) {
+			features := statestore.Features()
+			require.True(t, state.FeatureWorkflowList.IsPresent(features))
+		})
+
 		t.Run("workflow list", func(t *testing.T) {
 			lister, ok := statestore.(workflowtest.Store)
 			require.True(t, ok, "the component does not implement state.WorkflowLister")
@@ -2020,6 +2025,16 @@ func ConformanceTests(t *testing.T, props map[string]string, statestore state.St
 				return !errors.Is(err, state.ErrWorkflowListNotReady)
 			}, 2*time.Minute, 500*time.Millisecond)
 			workflowtest.Run(t, lister)
+		})
+	} else {
+		t.Run("component does not implement WorkflowLister interface", func(t *testing.T) {
+			_, ok := statestore.(state.WorkflowLister)
+			require.False(t, ok)
+		})
+
+		t.Run("WorkflowList feature not present", func(t *testing.T) {
+			features := statestore.Features()
+			require.False(t, state.FeatureWorkflowList.IsPresent(features))
 		})
 	}
 }

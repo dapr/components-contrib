@@ -93,15 +93,19 @@ var listIndexNames = []string{
 	wfNameIndexName, wfNameKeyIndexName, wfNameCreatedIndexName, wfNameCompletedIndexName,
 }
 
-func setWorkflow(t *testing.T, s *MongoDB, key, scope string) {
-	t.Helper()
-	require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v"), Metadata: map[string]string{
+func workflowSetRequest(key, scope string) *state.SetRequest {
+	return &state.SetRequest{Key: key, Value: []byte("v"), Metadata: map[string]string{
 		state.WorkflowMetadataScope:       scope,
 		state.WorkflowMetadataName:        "order",
 		state.WorkflowMetadataStatus:      "1",
 		state.WorkflowMetadataCreatedAt:   "2026-01-01T00:00:00Z",
 		state.WorkflowMetadataCompletedAt: "2026-01-02T00:00:00Z",
-	}}))
+	}}
+}
+
+func setWorkflow(t *testing.T, s *MongoDB, key, scope string) {
+	t.Helper()
+	require.NoError(t, s.Set(t.Context(), workflowSetRequest(key, scope)))
 }
 
 func TestWorkflowListerIntegration(t *testing.T) {
@@ -192,33 +196,40 @@ func TestWorkflowIndexBuildIntegration(t *testing.T) {
 		waitReady(t, b)
 	})
 
+	// A failed build returns its error until a retry succeeds.
 	t.Run("a failed build is retried", func(t *testing.T) {
 		s := newTestStore(t, conn, testCollection())
+		injected := errors.New("injected")
 		var fail atomic.Bool
 		fail.Store(true)
 		s.wfIndexRetryWait = 50 * time.Millisecond
 		s.wfIndexCreate = func(ctx context.Context, models []mongo.IndexModel) error {
 			if fail.Load() {
-				return errors.New("injected")
+				return injected
 			}
 			_, err := s.collection.Indexes().CreateMany(ctx, models)
 			return err
 		}
 		_, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
-		require.ErrorIs(t, err, state.ErrWorkflowListNotReady)
-		time.Sleep(200 * time.Millisecond)
-		_, err = s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
-		require.ErrorIs(t, err, state.ErrWorkflowListNotReady)
+		require.Error(t, err)
+		require.Eventually(t, func() bool {
+			_, err = s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
+			return errors.Is(err, injected)
+		}, 5*time.Second, 10*time.Millisecond)
+		require.ErrorIs(t, err, state.ErrWorkflowListNotReady, "the caller still tries again")
+		require.ErrorContains(t, err, "the indexes cannot be built")
 		fail.Store(false)
 		waitReady(t, s)
+		assert.Nil(t, s.wfIndexErr.Load(), "a build that succeeds clears the error")
 	})
 
 	t.Run("a save during the build is listed", func(t *testing.T) {
 		s := newTestStore(t, conn, testCollection())
 		s.wfIndexCreate = func(ctx context.Context, models []mongo.IndexModel) error {
-			setWorkflow(t, s, scope+"during||metadata", scope)
+			saved := make(chan error, 1)
+			go func() { saved <- s.Set(ctx, workflowSetRequest(scope+"during||metadata", scope)) }()
 			_, err := s.collection.Indexes().CreateMany(ctx, models)
-			return err
+			return errors.Join(err, <-saved)
 		}
 		waitReady(t, s)
 		resp, err := s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{1}})
@@ -248,7 +259,9 @@ func TestWorkflowIndexBuildIntegration(t *testing.T) {
 			t.Fatal("Close returned before the build exited")
 		}
 		_, err = s.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: scope})
-		require.ErrorIs(t, err, state.ErrWorkflowListNotReady)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, state.ErrWorkflowListNotReady)
+		require.ErrorContains(t, err, "the state store is closed")
 		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, int32(1), builds.Load())
 	})

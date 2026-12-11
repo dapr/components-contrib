@@ -94,7 +94,10 @@ type MongoDB struct {
 	deleteWithNow bool
 
 	// wfIndexReady is set once the indexes of ListWorkflows exist.
-	wfIndexReady   atomic.Bool
+	wfIndexReady atomic.Bool
+	// wfIndexErr holds the error of the last build when it failed, and nil
+	// once a build succeeds.
+	wfIndexErr     atomic.Pointer[error]
 	wfIndexRebuild chan struct{}
 	// wfIndexMu guards the start of the index build and Close.
 	wfIndexMu      sync.Mutex
@@ -138,6 +141,7 @@ func NewMongoDB(logger logger.Logger) state.Store {
 			state.FeatureQueryAPI,
 			state.FeatureTTL,
 			state.FeatureKeysLike,
+			state.FeatureWorkflowList,
 		},
 		logger: logger,
 	}

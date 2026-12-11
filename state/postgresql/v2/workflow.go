@@ -17,12 +17,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dapr/components-contrib/state"
 )
+
+// workflowMaxNameKeyLen is the maximum of the length of the name plus the
+// length of the key, in bytes, whose workflow attributes doSet writes. An
+// entry of a btree index has a size limit of 2704 bytes. The widest entry,
+// of (scope_hash, name, created_at, key) INCLUDE (status, completed_at),
+// holds the name and the key plus at most 66 bytes: the tuple header with
+// its null bitmap (16), the scope hash (8), the two text headers (8), the
+// two times (16), the status (4) and the alignment (14). PostgreSQL can
+// compress a long value in an index entry, but not random text. The limit
+// leaves a margin of about 80 bytes on top. With a name of
+// state.WorkflowMaxNameLen bytes, it leaves a key of 1536 bytes.
+const workflowMaxNameKeyLen = 2560
 
 // workflowScopeHash is the hash of a scope that the indexes of the workflow
 // index table hold: the first 8 bytes of its SHA-256, as a big-endian int64.
@@ -53,26 +66,19 @@ func workflowScopeHash(scope string) int64 {
 // nested loop: a plain join can become a merge join that reads the state
 // table from its start, so a deep page would cost its depth.
 func (p *PostgreSQL) ListWorkflows(ctx context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
-	if err := req.Validate(); err != nil {
+	order, after, err := req.Start()
+	if err != nil {
 		return nil, err
-	}
-	order := req.Order()
-	var after *state.WorkflowPosition
-	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
-		var err error
-		if after, err = order.ParseToken(*req.ContinuationToken); err != nil {
-			return nil, err
-		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
 	defer cancel()
 
 	// want is one more row than the page: a row past the page means that
-	// more rows follow.
+	// more rows follow. The cap keeps it positive on a 32-bit int.
 	want := 0
 	if req.PageSize > 0 {
-		want = int(req.PageSize) + 1
+		want = int(min(req.PageSize, math.MaxInt32-1)) + 1
 	}
 	var (
 		rows     []state.WorkflowPosition
@@ -106,7 +112,7 @@ func (p *PostgreSQL) ListWorkflows(ctx context.Context, req *state.ListWorkflows
 	}
 
 	resp := &state.ListWorkflowsResponse{Keys: make([]string, 0, len(rows))}
-	if req.PageSize > 0 && len(rows) > int(req.PageSize) {
+	if req.PageSize > 0 && uint64(len(rows)) > uint64(req.PageSize) {
 		rows = rows[:req.PageSize]
 		tok := order.Token(rows[len(rows)-1])
 		resp.ContinuationToken = &tok

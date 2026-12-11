@@ -51,8 +51,10 @@ const (
 
 func workflowDoc(a *state.WorkflowAttributes) bson.D {
 	return bson.D{
-		{Key: "scope", Value: a.Scope},
-		{Key: "name", Value: a.Name},
+		// The update is a pipeline, where a string that starts with $ is an
+		// expression. $literal keeps the scope and the name as they are.
+		{Key: "scope", Value: bson.D{{Key: "$literal", Value: a.Scope}}},
+		{Key: "name", Value: bson.D{{Key: "$literal", Value: a.Name}}},
 		{Key: "status", Value: a.Status},
 		{Key: "created", Value: unixNanos(a.CreatedAt)},
 		{Key: "completed", Value: unixNanos(a.CompletedAt)},
@@ -70,13 +72,17 @@ func unixNanos(t *time.Time) any {
 // background, once per instance, and returns at once. Init does not start it:
 // on a large collection the build reads every document, so it runs only once
 // someone lists workflows. Until the indexes exist, ListWorkflows returns
-// state.ErrWorkflowListNotReady. A request that finds an index missing asks
-// for a new build through wfIndexRebuild. After Close it starts nothing.
-func (m *MongoDB) ensureWorkflowIndex() {
+// state.ErrWorkflowListNotReady, or the error of the last build when it
+// failed. A request that finds an index missing asks for a new build through
+// wfIndexRebuild. After Close it starts nothing and returns false.
+func (m *MongoDB) ensureWorkflowIndex() bool {
 	m.wfIndexMu.Lock()
 	defer m.wfIndexMu.Unlock()
-	if m.wfIndexStarted || m.wfIndexClosed {
-		return
+	if m.wfIndexClosed {
+		return false
+	}
+	if m.wfIndexStarted {
+		return true
 	}
 	m.wfIndexStarted = true
 	ctx, cancel := context.WithCancel(context.Background())
@@ -138,6 +144,7 @@ func (m *MongoDB) ensureWorkflowIndex() {
 		for {
 			err := create(ctx, models)
 			if err == nil {
+				m.wfIndexErr.Store(nil)
 				m.wfIndexReady.Store(true)
 				select {
 				case <-ctx.Done():
@@ -149,6 +156,7 @@ func (m *MongoDB) ensureWorkflowIndex() {
 			if ctx.Err() != nil {
 				return
 			}
+			m.wfIndexErr.Store(&err)
 			m.logger.Warnf("Failed to create the workflow list indexes, retrying in %s: %v", retryWait, err)
 			select {
 			case <-ctx.Done():
@@ -157,6 +165,7 @@ func (m *MongoDB) ensureWorkflowIndex() {
 			}
 		}
 	}()
+	return true
 }
 
 // stopWorkflowIndex stops the build, waits for it to exit, and keeps any
@@ -235,28 +244,28 @@ func (r workflowRow) position(order state.WorkflowOrder) state.WorkflowPosition 
 // a completed bound reads the documents of the created range until the page
 // is full: the created index does not hold the completed time.
 func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsRequest) (*state.ListWorkflowsResponse, error) {
-	if err := req.Validate(); err != nil {
+	order, after, err := req.Start()
+	if err != nil {
 		return nil, err
 	}
-	order := req.Order()
-	var after *state.WorkflowPosition
-	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
-		var err error
-		if after, err = order.ParseToken(*req.ContinuationToken); err != nil {
-			return nil, err
-		}
-	}
 	if !m.wfIndexReady.Load() {
-		m.ensureWorkflowIndex()
+		if !m.ensureWorkflowIndex() {
+			return nil, errors.New("the state store is closed")
+		}
+		if buildErr := m.wfIndexErr.Load(); buildErr != nil {
+			return nil, fmt.Errorf("%w: the indexes cannot be built: %w", state.ErrWorkflowListNotReady, *buildErr)
+		}
 		return nil, state.ErrWorkflowListNotReady
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, m.operationTimeout)
 	defer cancel()
 
+	// want is one more row than the page: a row past the page means that
+	// more rows follow. The cap keeps it positive on a 32-bit int.
 	want := 0
 	if req.PageSize > 0 {
-		want = int(req.PageSize) + 1
+		want = int(min(req.PageSize, math.MaxInt32-1)) + 1
 	}
 	var (
 		rows     []workflowRow
@@ -290,7 +299,7 @@ func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsReq
 	}
 
 	resp := &state.ListWorkflowsResponse{Keys: make([]string, 0, len(rows))}
-	if req.PageSize > 0 && len(rows) > int(req.PageSize) {
+	if req.PageSize > 0 && uint64(len(rows)) > uint64(req.PageSize) {
 		rows = rows[:req.PageSize]
 		tok := order.Token(rows[len(rows)-1].position(order))
 		resp.ContinuationToken = &tok

@@ -288,6 +288,8 @@ func Run(t *testing.T, s Store) {
 			{state.WorkflowMetadataScope: scope},
 			{state.WorkflowMetadataScope: scope, state.WorkflowMetadataStatus: "running"},
 			{state.WorkflowMetadataScope: scope, state.WorkflowMetadataStatus: "0", state.WorkflowMetadataCreatedAt: "yesterday"},
+			{state.WorkflowMetadataScope: scope, state.WorkflowMetadataStatus: "0", state.WorkflowMetadataName: "a\x00b"},
+			{state.WorkflowMetadataScope: scope, state.WorkflowMetadataStatus: "0", state.WorkflowMetadataName: "a\xffb"},
 		} {
 			key := fmt.Sprintf("%s%d||metadata", prefix, i)
 			require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: key, Value: []byte("v"), Metadata: md}))
@@ -296,6 +298,44 @@ func Run(t *testing.T, s Store) {
 			}))
 		}
 		assert.Empty(t, walk(t, s, state.ListWorkflowsRequest{Scope: scope}, nil))
+	})
+
+	// A store whose update is an expression language (MongoDB) keeps a name
+	// that looks like an expression as it is.
+	t.Run("a name that starts with $ is kept as it is", func(t *testing.T) {
+		scope, prefix := newScope()
+		a := instance{key: prefix + "a||metadata", name: "$$x", status: running, created: at(1)}
+		b := instance{key: prefix + "b||metadata", name: "$value", status: running, created: at(1)}
+		save(t, s, scope, a)
+		save(t, s, scope, b)
+		// Again, now that the row has a value.
+		save(t, s, scope, b)
+		assert.Equal(t, []string{a.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Name: "$$x"}, nil))
+		assert.Equal(t, []string{b.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Name: "$value"}, nil))
+	})
+
+	t.Run("a first write writes the attributes on a new key", func(t *testing.T) {
+		scope, prefix := newScope()
+		in := instance{key: prefix + "a||metadata", status: running, created: at(1)}
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{
+			Key: in.key, Value: []byte("m"), Metadata: metadataOf(scope, in),
+			Options: state.SetStateOption{Concurrency: state.FirstWrite},
+		}))
+		assert.Equal(t, []string{in.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{running}}, nil))
+	})
+
+	t.Run("a failed first write keeps the attributes", func(t *testing.T) {
+		scope, prefix := newScope()
+		in := instance{key: prefix + "a||metadata", status: running, created: at(1)}
+		save(t, s, scope, in)
+		changed := in
+		changed.status, changed.completed = completed, at(9)
+		require.Error(t, s.Set(t.Context(), &state.SetRequest{
+			Key: in.key, Value: []byte("m2"), Metadata: metadataOf(scope, changed),
+			Options: state.SetStateOption{Concurrency: state.FirstWrite},
+		}))
+		assert.Equal(t, []string{in.key}, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{running}}, nil))
+		assert.Empty(t, walk(t, s, state.ListWorkflowsRequest{Scope: scope, Statuses: []int32{completed}}, nil))
 	})
 
 	t.Run("a single set writes the attributes", func(t *testing.T) {
@@ -418,14 +458,15 @@ func Run(t *testing.T, s Store) {
 			want := expected(&req, scope, insts)
 			got := walk(t, s, req, func(page int) {
 				// Move every running instance to completed, and back.
-				for _, in := range insts {
+				for i := range insts {
+					in := &insts[i]
 					switch in.status {
 					case running:
 						in.status, in.completed = completed, at(500)
 					case completed:
 						in.status, in.completed = running, nil
 					}
-					save(t, s, scope, in)
+					save(t, s, scope, *in)
 				}
 			})
 			assert.Equal(t, want, got, name)
@@ -445,7 +486,8 @@ func Run(t *testing.T, s Store) {
 		last := want[len(want)-1]
 		want = want[:len(want)-1]
 		got := walk(t, s, req, func(page int) {
-			for _, in := range insts {
+			for i := range insts {
+				in := &insts[i]
 				switch {
 				case in.key == last:
 					in.status = suspended
@@ -454,7 +496,7 @@ func Run(t *testing.T, s Store) {
 				case in.status == completed:
 					in.status, in.completed = running, nil
 				}
-				save(t, s, scope, in)
+				save(t, s, scope, *in)
 			}
 		})
 		assert.Equal(t, want, got)
@@ -557,6 +599,26 @@ func Run(t *testing.T, s Store) {
 		} {
 			tc.req.Scope = scope
 			assert.Equal(t, tc.want, walk(t, s, tc.req, nil), "%+v", tc.req)
+		}
+	})
+
+	// On a 32-bit int, a page size of 2^31 or more is negative as an int.
+	t.Run("a page size past the int32 range", func(t *testing.T) {
+		scope, prefix := newScope()
+		a := instance{key: prefix + "a||metadata", status: running, created: at(1)}
+		b := instance{key: prefix + "b||metadata", status: running, created: at(2)}
+		save(t, s, scope, a)
+		save(t, s, scope, b)
+		for _, req := range []state.ListWorkflowsRequest{
+			{Scope: scope},
+			{Scope: scope, Statuses: []int32{running}},
+			{Scope: scope, CreatedFrom: at(0)},
+		} {
+			req.PageSize = math.MaxUint32
+			resp, err := s.ListWorkflows(t.Context(), &req)
+			require.NoError(t, err)
+			assert.Equal(t, []string{a.key, b.key}, resp.Keys)
+			assert.Nil(t, resp.ContinuationToken)
 		}
 	})
 

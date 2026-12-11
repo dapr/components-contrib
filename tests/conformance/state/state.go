@@ -16,7 +16,6 @@ package state
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -2020,9 +2019,10 @@ func ConformanceTests(t *testing.T, props map[string]string, statestore state.St
 			require.True(t, ok, "the component does not implement state.WorkflowLister")
 			// A store can need time before it lists: MongoDB builds its
 			// indexes on the first list.
-			require.Eventually(t, func() bool {
+			// On a timeout, it reports the last error.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				_, err := lister.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: key + "||ready||"})
-				return !errors.Is(err, state.ErrWorkflowListNotReady)
+				assert.NotErrorIs(c, err, state.ErrWorkflowListNotReady)
 			}, 2*time.Minute, 500*time.Millisecond)
 			workflowtest.Run(t, lister)
 		})

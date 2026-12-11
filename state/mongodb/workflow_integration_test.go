@@ -114,6 +114,24 @@ func TestWorkflowListerIntegration(t *testing.T) {
 	waitReady(t, s)
 	workflowtest.Run(t, s)
 
+	// An app ID can start with $ in self-hosted mode. The update is a
+	// pipeline, so the scope must be stored as it is, not read as an
+	// expression.
+	t.Run("a scope that starts with $", func(t *testing.T) {
+		scope := "$value||"
+		setWorkflow(t, s, scope+"a||metadata", scope)
+		from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		for name, req := range map[string]*state.ListWorkflowsRequest{
+			"key order":       {Scope: scope},
+			"created order":   {Scope: scope, CreatedFrom: &from},
+			"completed order": {Scope: scope, CompletedFrom: &from},
+		} {
+			resp, err := s.ListWorkflows(t.Context(), req)
+			require.NoError(t, err, name)
+			assert.Equal(t, []string{scope + "a||metadata"}, resp.Keys, name)
+		}
+	})
+
 	// A dropped index makes the list not ready, and is built again.
 	scope := "app||dropped||"
 	setWorkflow(t, s, scope+"a||metadata", scope)

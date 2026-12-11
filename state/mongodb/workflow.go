@@ -261,12 +261,7 @@ func (m *MongoDB) ListWorkflows(ctx context.Context, req *state.ListWorkflowsReq
 	qctx, cancel := context.WithTimeout(ctx, m.operationTimeout)
 	defer cancel()
 
-	// want is one more row than the page: a row past the page means that
-	// more rows follow. The cap keeps it positive on a 32-bit int.
-	want := 0
-	if req.PageSize > 0 {
-		want = int(min(req.PageSize, math.MaxInt32-1)) + 1
-	}
+	want := req.PageLimit()
 	var (
 		rows     []workflowRow
 		statuses []int32

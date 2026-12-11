@@ -157,6 +157,17 @@ func assertTime(t *testing.T, want, got *time.Time) {
 func TestListWorkflowsRequestValidate(t *testing.T) {
 	require.Error(t, (&ListWorkflowsRequest{}).Validate())
 	require.NoError(t, (&ListWorkflowsRequest{Scope: "s"}).Validate())
+
+	// A name that the save path treats as malformed.
+	longName := strings.Repeat("n", WorkflowMaxNameLen)
+	require.NoError(t, (&ListWorkflowsRequest{Scope: "s", Name: longName}).Validate(), "name at the maximum length")
+	for name, n := range map[string]string{
+		"name too long":           longName + "n",
+		"name with a NUL byte":    "a\x00b",
+		"name with invalid UTF-8": "a\xffb",
+	} {
+		require.Error(t, (&ListWorkflowsRequest{Scope: "s", Name: n}).Validate(), name)
+	}
 }
 
 func TestListWorkflowsRequestStart(t *testing.T) {
@@ -288,6 +299,23 @@ func TestSortedStatuses(t *testing.T) {
 	assert.Equal(t, []int32{0, 1, 3}, req.SortedStatuses())
 	assert.Equal(t, []int32{3, 1, 3, 0, 1}, req.Statuses, "the request is unchanged")
 	assert.Empty(t, (&ListWorkflowsRequest{}).SortedStatuses())
+}
+
+func TestListWorkflowsRequestPageLimit(t *testing.T) {
+	for _, tc := range []struct {
+		size uint32
+		want int
+	}{
+		{0, 0},
+		{1, 2},
+		{5, 6},
+		{math.MaxInt32 - 2, math.MaxInt32 - 1},
+		{math.MaxInt32 - 1, math.MaxInt32},
+		{math.MaxInt32, math.MaxInt32},
+		{math.MaxUint32, math.MaxInt32},
+	} {
+		assert.Equal(t, tc.want, (&ListWorkflowsRequest{PageSize: tc.size}).PageLimit(), "page size %d", tc.size)
+	}
 }
 
 func TestWorkflowUnixNanos(t *testing.T) {

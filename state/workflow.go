@@ -34,6 +34,12 @@ import (
 // differ: MongoDB and PostgreSQL keep the old attributes on the new value,
 // and the in-memory store treats the row as missing and drops them. The Dapr
 // runtime sets no TTL on the metadata row, so it does not make that case.
+// The status is required: a SetRequest without it, or with a status that is
+// not a decimal int32, has malformed attributes, so it leaves the attributes
+// of the row as they are, and a new row has none and is not listed. A store
+// can also drop the attributes of a SetRequest that exceed its own size
+// limit (PostgreSQL v2: a name plus a key of more than 2560 bytes), and the
+// row keeps its previous attributes.
 const (
 	// WorkflowMetadataScope is the key prefix of the workflow instances of an
 	// app. ListWorkflowsRequest.Scope selects it. A store keeps the
@@ -56,9 +62,10 @@ const (
 const WorkflowMaxNameLen = 1024
 
 // ErrWorkflowListNotReady is returned by ListWorkflows when the store cannot
-// serve the request yet, for example while it builds an index. The caller
-// tries again later. The error can also wrap the cause, such as the error of
-// the last failed index build.
+// serve the request yet, for example while it builds an index. The error can
+// also wrap the error of the last failed index build, which the store logs.
+// That cause can be permanent, for example an index with the same name and
+// other keys, so a caller that retries must bound its wait.
 var ErrWorkflowListNotReady = errors.New("workflow list is not ready")
 
 // WorkflowLister is an optional interface of a state store that keeps the
@@ -196,10 +203,14 @@ func parseWorkflowTime(md map[string]string, key string) (*time.Time, error) {
 	return &t, nil
 }
 
-// Validate checks the request.
+// Validate checks the request. It rejects a name that
+// ParseWorkflowAttributes treats as malformed: no row can have it.
 func (r *ListWorkflowsRequest) Validate() error {
 	if r.Scope == "" {
 		return errors.New("workflow list scope cannot be empty")
+	}
+	if len(r.Name) > WorkflowMaxNameLen || !utf8.ValidString(r.Name) || strings.ContainsRune(r.Name, 0) {
+		return errors.New("invalid workflow list name")
 	}
 	return nil
 }
@@ -313,6 +324,17 @@ func (r *ListWorkflowsRequest) SortedStatuses() []int32 {
 	s := slices.Clone(r.Statuses)
 	slices.Sort(s)
 	return slices.Compact(s)
+}
+
+// PageLimit returns the number of rows a store reads for a page of r: one
+// more than PageSize, because a row past the page means that more rows
+// follow. It is at most math.MaxInt32 on every platform, so it fits an int
+// and an int32. Zero means no limit.
+func (r *ListWorkflowsRequest) PageLimit() int {
+	if r.PageSize == 0 {
+		return 0
+	}
+	return int(min(r.PageSize, math.MaxInt32-1)) + 1
 }
 
 // WorkflowUnixNanos returns t as nanoseconds since the Unix epoch, for a store

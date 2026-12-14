@@ -268,6 +268,16 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 		Expiration:   expiration,
 	}
 
+	// Pass the request metadata through as AMQP message headers, like the
+	// RabbitMQ output binding does. This lets callers propagate values such as
+	// traceparent/tracestate or custom headers to consumers and headers exchanges.
+	if len(req.Metadata) > 0 {
+		p.Headers = make(amqp.Table, len(req.Metadata))
+		for k, v := range req.Metadata {
+			p.Headers[k] = v
+		}
+	}
+
 	priority, ok, err := metadata.TryGetPriority(req.Metadata)
 	if err != nil {
 		r.logger.Warnf("%s publishing to %s failed to parse priority: %v, it is ignored.", logMessagePrefix, req.Topic, err)

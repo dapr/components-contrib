@@ -979,6 +979,57 @@ func TestPublishMetadataProperties(t *testing.T) {
 	assert.Equal(t, "application/json", broker.lastMsgMetadata.ContentType)
 }
 
+// TestPublishMetadataPassedAsHeaders tests that request metadata is passed to the broker as AMQP headers
+func TestPublishMetadataPassedAsHeaders(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	metadata := pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:   "anyhost",
+			metadataConsumerIDKey: "consumer",
+		},
+	}}
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
+
+	topic := "headerstest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	t.Run("custom metadata is set as headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+			Metadata: map[string]string{
+				"traceparent":        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+				"tracestate":         "vendor=abc",
+				"x-datadog-trace-id": "12345",
+				"x-custom":           "foo",
+				"messageID":          "msg-123",
+			},
+		})
+		require.NoError(t, err)
+
+		headers := broker.lastMsgMetadata.Headers
+		assert.Equal(t, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", headers["traceparent"])
+		assert.Equal(t, "vendor=abc", headers["tracestate"])
+		assert.Equal(t, "12345", headers["x-datadog-trace-id"])
+		assert.Equal(t, "foo", headers["x-custom"])
+
+		// Mapped properties are still set as AMQP properties
+		assert.Equal(t, "msg-123", broker.lastMsgMetadata.MessageId)
+	})
+
+	t.Run("no metadata means no headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, broker.lastMsgMetadata.Headers)
+	})
+}
+
 func TestPublishMessagePropertiesToMetadataFlag(t *testing.T) {
 	topicName := "test-topic"
 	messageData := []byte("test message data")

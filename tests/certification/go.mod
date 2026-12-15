@@ -23,8 +23,8 @@ require (
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cloudwego/kitex v0.16.1
 	github.com/cloudwego/kitex-examples v0.4.2
-	github.com/dapr/components-contrib v1.19.1-0.20261126140908-2c9078d426b0
-	github.com/dapr/dapr v1.19.0-rc.7
+	github.com/dapr/components-contrib v1.19.1-0.20261215182115-e05645ac732d
+	github.com/dapr/dapr v1.19.0-rc.1.0.20261215194930-a14ccd931df2
 	github.com/dapr/go-sdk v1.14.0-rc.2
 	github.com/dapr/kit v0.19.1-0.20261207165131-a714d77cedb7
 	github.com/eclipse/paho.mqtt.golang v1.5.1
@@ -145,7 +145,7 @@ require (
 	github.com/cloudwego/thriftgo v0.4.3 // indirect
 	github.com/creasty/defaults v1.5.2 // indirect
 	github.com/cyphar/filepath-securejoin v0.6.1 // indirect
-	github.com/dapr/durabletask-go v0.15.1 // indirect
+	github.com/dapr/durabletask-go v0.16.1-0.20261209154902-3d8748f979ac // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect

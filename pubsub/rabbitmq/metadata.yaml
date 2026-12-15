@@ -271,13 +271,23 @@ metadata:
       Whether to publish AMQP message properties (headers, message ID, etc.) to the metadata.
     default: '"false"'
     example: '"true", "false"'
+  - name: publishMetadataAsHeaders
+    type: bool
+    description: |
+      Whether to set the publish request metadata as AMQP message headers, for example
+      to propagate traceparent, tracestate or custom headers to consumers and headers
+      exchanges. Keys that Dapr or the component consume themselves (rawPayload,
+      routingKey, ttl, ttlInSeconds, priority, contentType, messageID, correlationID,
+      type, pubsubName, CC, BCC and keys starting with "cloudevent."), empty values and
+      keys longer than 255 bytes are never set as headers. Publishing fails if the
+      headers exceed 120 KiB.
+    default: '"false"'
+    example: '"true", "false"'
   - name: excludeHeaderMetaRegex
     type: string
     description: |
       A regular expression matching publish request metadata keys that must not be
-      set as AMQP message headers. By default all request metadata is set as headers,
-      except the keys Dapr and the component consume themselves (rawPayload,
-      routingKey, ttl, ttlInSeconds, priority, contentType, messageID,
-      correlationID and type), which are never set as headers.
+      set as AMQP message headers when publishMetadataAsHeaders is true. The match
+      is case-sensitive: add (?i) to the expression to ignore case.
     default: '""'
-    example: '"^x-internal-.*$"'
+    example: '"(?i)^x-internal-.*$"'

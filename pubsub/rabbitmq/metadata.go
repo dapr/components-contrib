@@ -58,6 +58,7 @@ type rabbitmqMetadata struct {
 	Concurrency                        pubsub.ConcurrencyMode `mapstructure:"concurrency"`
 	DefaultQueueTTL                    *time.Duration         `mapstructure:"ttlInSeconds"`
 	PublishMessagePropertiesToMetadata bool                   `mapstructure:"publishMessagePropertiesToMetadata"`
+	PublishMetadataAsHeaders           bool                   `mapstructure:"publishMetadataAsHeaders"`
 	ExcludeHeaderMetaRegex             string                 `mapstructure:"excludeHeaderMetaRegex"`
 	excludeHeaderMetaRegex             *regexp.Regexp         `mapstructure:"-"`
 }

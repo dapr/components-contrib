@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -234,6 +235,10 @@ func (r *rabbitMQ) reconnect(connectionCount int) error {
 // nonHeaderPublishKeys are request metadata keys that Dapr or this component
 // consume themselves, either as controls (routing key, TTL, priority, raw
 // payload) or as AMQP message properties. They are never set as headers.
+// CC and BCC are sender-selected distribution headers that RabbitMQ accepts
+// only as an array; any other type makes the broker close the channel.
+// pubsubName is added by the Dapr runtime when it republishes to a dead-letter
+// topic.
 var nonHeaderPublishKeys = []string{
 	metadata.RawPayloadKey,
 	reqMetadataRoutingKey,
@@ -244,20 +249,51 @@ var nonHeaderPublishKeys = []string{
 	common.MetadataKeyMessageID,
 	common.MetadataKeyCorrelationID,
 	common.MetadataKeyType,
+	"CC",
+	"BCC",
+	"pubsubName",
 }
 
+const (
+	// cloudEventMetadataPrefix is the prefix of the keys the Dapr runtime
+	// reads to override CloudEvent fields. Their values are already in the body.
+	cloudEventMetadataPrefix = "cloudevent."
+	// maxHeaderKeyLength is the maximum length of an AMQP field-table key.
+	maxHeaderKeyLength = 255
+	// maxPublishHeadersSize is the maximum estimated size of the encoded
+	// headers table. It is kept below the default frame_max of RabbitMQ
+	// (131072 bytes): a larger content header frame makes the broker close the
+	// connection.
+	maxPublishHeadersSize = 120 * 1024
+)
+
 // publishHeaders builds the AMQP headers for a publish request from its
-// metadata. The keys in nonHeaderPublishKeys (matched case-insensitively) and
-// the keys matching the excludeHeaderMetaRegex component metadata are skipped.
-// It returns nil when there is nothing to set.
-func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) amqp.Table {
-	var headers amqp.Table
+// metadata. It skips the keys in nonHeaderPublishKeys (case-insensitive), keys
+// starting with "cloudevent.", empty values, keys longer than 255 bytes
+// (which AMQP cannot encode) and keys matching the excludeHeaderMetaRegex
+// component metadata. It returns nil when there is nothing to set and an error
+// when the headers are too large to be sent.
+func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) (amqp.Table, error) {
+	var (
+		headers amqp.Table
+		size    int
+	)
 	for k, v := range reqMetadata {
-		if isNonHeaderPublishKey(k) {
+		if v == "" || isNonHeaderPublishKey(k) || strings.HasPrefix(k, cloudEventMetadataPrefix) {
+			continue
+		}
+		if len(k) > maxHeaderKeyLength {
+			r.logger.Debugf("%s metadata key %q is longer than %d bytes and is not set as a header", logMessagePrefix, k[:32]+"...", maxHeaderKeyLength)
+
 			continue
 		}
 		if r.metadata.excludeHeaderMetaRegex != nil && r.metadata.excludeHeaderMetaRegex.MatchString(k) {
 			continue
+		}
+		// key (1 + len), value type (1), value (4 + len)
+		size += len(k) + len(v) + 6
+		if size > maxPublishHeadersSize {
+			return nil, fmt.Errorf("%s publish metadata set as headers exceeds the maximum size of %d bytes", errorMessagePrefix, maxPublishHeadersSize)
 		}
 		if headers == nil {
 			headers = make(amqp.Table, len(reqMetadata))
@@ -265,17 +301,13 @@ func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) amqp.Table {
 		headers[k] = v
 	}
 
-	return headers
+	return headers, nil
 }
 
 func isNonHeaderPublishKey(key string) bool {
-	for _, k := range nonHeaderPublishKeys {
-		if strings.EqualFold(k, key) {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(nonHeaderPublishKeys, func(k string) bool {
+		return strings.EqualFold(k, key)
+	})
 }
 
 func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) (rabbitMQChannelBroker, int, error) {
@@ -318,7 +350,12 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 	// Pass the request metadata through as AMQP message headers. This lets
 	// callers propagate values such as traceparent/tracestate or custom headers
 	// to consumers and headers exchanges.
-	p.Headers = r.publishHeaders(req.Metadata)
+	if r.metadata.PublishMetadataAsHeaders {
+		p.Headers, err = r.publishHeaders(req.Metadata)
+		if err != nil {
+			return r.channel, r.connectionCount, err
+		}
+	}
 
 	priority, ok, err := metadata.TryGetPriority(req.Metadata)
 	if err != nil {

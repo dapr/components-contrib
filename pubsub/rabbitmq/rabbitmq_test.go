@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -985,8 +986,9 @@ func TestPublishMetadataPassedAsHeaders(t *testing.T) {
 	pubsubRabbitMQ := newRabbitMQTest(broker)
 	metadata := pubsub.Metadata{Base: mdata.Base{
 		Properties: map[string]string{
-			metadataHostnameKey:   "anyhost",
-			metadataConsumerIDKey: "consumer",
+			metadataHostnameKey:        "anyhost",
+			metadataConsumerIDKey:      "consumer",
+			"publishMetadataAsHeaders": "true",
 		},
 	}}
 	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
@@ -1074,6 +1076,7 @@ func TestPublishExcludeHeaderMetaRegex(t *testing.T) {
 			metadataHostnameKey:               "anyhost",
 			metadataConsumerIDKey:             "consumer",
 			metadataExcludeHeaderMetaRegexKey: "^x-internal-.*$",
+			"publishMetadataAsHeaders":        "true",
 		},
 	}}
 	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
@@ -1089,14 +1092,67 @@ func TestPublishExcludeHeaderMetaRegex(t *testing.T) {
 		Metadata: map[string]string{
 			"traceparent":       "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 			"x-internal-secret": "nope",
+			"X-Internal-Other":  "case-sensitive",
 			"x-custom":          "foo",
 		},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, amqp.Table{
-		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-		"x-custom":    "foo",
+		"traceparent":      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"X-Internal-Other": "case-sensitive",
+		"x-custom":         "foo",
 	}, broker.lastMsgMetadata.Headers)
+}
+
+// TestPublishMetadataAsHeadersDisabledByDefault tests that no headers are set unless publishMetadataAsHeaders is true
+func TestPublishMetadataAsHeadersDisabledByDefault(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{metadataHostnameKey: "anyhost", metadataConsumerIDKey: "consumer"},
+	}}))
+	topic := "defaulttest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	require.NoError(t, pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "x-custom": "foo"},
+	}))
+	assert.Empty(t, broker.lastMsgMetadata.Headers)
+}
+
+func TestPublishHeadersUnsafeKeys(t *testing.T) {
+	r := newRabbitMQTest(newBroker())
+	r.metadata = &rabbitmqMetadata{}
+
+	t.Run("keys that break the broker or Dapr internals are skipped", func(t *testing.T) {
+		headers, err := r.publishHeaders(map[string]string{
+			"CC":                     "a",
+			"bcc":                    "b",
+			"pubsubName":             "pubsub",
+			"cloudevent.id":          "id",
+			"cloudevent.type":        "t",
+			"tracestate":             "",
+			strings.Repeat("k", 256): "too long",
+			strings.Repeat("k", 255): "ok",
+			"x-custom":               "foo",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, amqp.Table{strings.Repeat("k", 255): "ok", "x-custom": "foo"}, headers)
+	})
+
+	t.Run("headers larger than the frame size fail the publish", func(t *testing.T) {
+		md := map[string]string{}
+		for i := range 10 {
+			md[fmt.Sprintf("k%d", i)] = strings.Repeat("v", 20*1024)
+		}
+		headers, err := r.publishHeaders(md)
+		require.Error(t, err)
+		assert.Nil(t, headers)
+	})
 }
 
 func TestPublishMessagePropertiesToMetadataFlag(t *testing.T) {

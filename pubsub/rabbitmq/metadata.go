@@ -16,6 +16,7 @@ package rabbitmq
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,6 +58,8 @@ type rabbitmqMetadata struct {
 	Concurrency                        pubsub.ConcurrencyMode `mapstructure:"concurrency"`
 	DefaultQueueTTL                    *time.Duration         `mapstructure:"ttlInSeconds"`
 	PublishMessagePropertiesToMetadata bool                   `mapstructure:"publishMessagePropertiesToMetadata"`
+	ExcludeHeaderMetaRegex             string                 `mapstructure:"excludeHeaderMetaRegex"`
+	excludeHeaderMetaRegex             *regexp.Regexp         `mapstructure:"-"`
 }
 
 const (
@@ -90,6 +93,7 @@ const (
 	metadataHeartBeatKey                          = "heartBeat"
 	metadataQueueNameKey                          = "queueName"
 	metadataPublishMessagePropertiesToMetadataKey = "publishMessagePropertiesToMetadata"
+	metadataExcludeHeaderMetaRegexKey             = "excludeHeaderMetaRegex"
 
 	defaultReconnectWaitSeconds = 3
 
@@ -165,6 +169,14 @@ func createMetadata(pubSubMetadata pubsub.Metadata, log logger.Logger) (*rabbitm
 			return &result, fmt.Errorf("%s protocol does not match connection string, protocol: %s, connection string: %s", errorMessagePrefix, result.Protocol, result.ConnectionString)
 		}
 		result.internalProtocol = result.Protocol
+	}
+
+	if result.ExcludeHeaderMetaRegex != "" {
+		re, err := regexp.Compile(result.ExcludeHeaderMetaRegex)
+		if err != nil {
+			return &result, fmt.Errorf("%s invalid %s %q: %w", errorMessagePrefix, metadataExcludeHeaderMetaRegexKey, result.ExcludeHeaderMetaRegex, err)
+		}
+		result.excludeHeaderMetaRegex = re
 	}
 
 	if result.DeliveryMode > 2 {

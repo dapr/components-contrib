@@ -231,6 +231,53 @@ func (r *rabbitMQ) reconnect(connectionCount int) error {
 	return nil
 }
 
+// nonHeaderPublishKeys are request metadata keys that Dapr or this component
+// consume themselves, either as controls (routing key, TTL, priority, raw
+// payload) or as AMQP message properties. They are never set as headers.
+var nonHeaderPublishKeys = []string{
+	metadata.RawPayloadKey,
+	reqMetadataRoutingKey,
+	metadata.TTLMetadataKey,
+	metadata.TTLInSecondsMetadataKey,
+	metadata.PriorityMetadataKey,
+	common.MetadataKeyContentType,
+	common.MetadataKeyMessageID,
+	common.MetadataKeyCorrelationID,
+	common.MetadataKeyType,
+}
+
+// publishHeaders builds the AMQP headers for a publish request from its
+// metadata. The keys in nonHeaderPublishKeys (matched case-insensitively) and
+// the keys matching the excludeHeaderMetaRegex component metadata are skipped.
+// It returns nil when there is nothing to set.
+func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) amqp.Table {
+	var headers amqp.Table
+	for k, v := range reqMetadata {
+		if isNonHeaderPublishKey(k) {
+			continue
+		}
+		if r.metadata.excludeHeaderMetaRegex != nil && r.metadata.excludeHeaderMetaRegex.MatchString(k) {
+			continue
+		}
+		if headers == nil {
+			headers = make(amqp.Table, len(reqMetadata))
+		}
+		headers[k] = v
+	}
+
+	return headers
+}
+
+func isNonHeaderPublishKey(key string) bool {
+	for _, k := range nonHeaderPublishKeys {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) (rabbitMQChannelBroker, int, error) {
 	r.channelMutex.Lock()
 	defer r.channelMutex.Unlock()
@@ -268,15 +315,10 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 		Expiration:   expiration,
 	}
 
-	// Pass the request metadata through as AMQP message headers, like the
-	// RabbitMQ output binding does. This lets callers propagate values such as
-	// traceparent/tracestate or custom headers to consumers and headers exchanges.
-	if len(req.Metadata) > 0 {
-		p.Headers = make(amqp.Table, len(req.Metadata))
-		for k, v := range req.Metadata {
-			p.Headers[k] = v
-		}
-	}
+	// Pass the request metadata through as AMQP message headers. This lets
+	// callers propagate values such as traceparent/tracestate or custom headers
+	// to consumers and headers exchanges.
+	p.Headers = r.publishHeaders(req.Metadata)
 
 	priority, ok, err := metadata.TryGetPriority(req.Metadata)
 	if err != nil {

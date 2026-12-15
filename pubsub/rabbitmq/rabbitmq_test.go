@@ -1020,6 +1020,41 @@ func TestPublishMetadataPassedAsHeaders(t *testing.T) {
 		assert.Equal(t, "msg-123", broker.lastMsgMetadata.MessageId)
 	})
 
+	t.Run("control and mapped keys are not set as headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+			Metadata: map[string]string{
+				"rawPayload":    "true",
+				"routingKey":    "rk",
+				"ttlInSeconds":  "10",
+				"ttl":           "10",
+				"priority":      "1",
+				"contentType":   "application/json",
+				"messageID":     "msg-1",
+				"CorrelationID": "corr-1",
+				"type":          "t",
+				"x-custom":      "foo",
+			},
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, amqp.Table{"x-custom": "foo"}, broker.lastMsgMetadata.Headers)
+		assert.Equal(t, "msg-1", broker.lastMsgMetadata.MessageId)
+		assert.Equal(t, "corr-1", broker.lastMsgMetadata.CorrelationId)
+		assert.Equal(t, "application/json", broker.lastMsgMetadata.ContentType)
+	})
+
+	t.Run("only excluded keys means no headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic:    topic,
+			Data:     []byte("test message"),
+			Metadata: map[string]string{"rawPayload": "true", "routingKey": "rk"},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, broker.lastMsgMetadata.Headers)
+	})
+
 	t.Run("no metadata means no headers", func(t *testing.T) {
 		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
 			Topic: topic,
@@ -1028,6 +1063,40 @@ func TestPublishMetadataPassedAsHeaders(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, broker.lastMsgMetadata.Headers)
 	})
+}
+
+// TestPublishExcludeHeaderMetaRegex tests that keys matching excludeHeaderMetaRegex are not set as headers
+func TestPublishExcludeHeaderMetaRegex(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	metadata := pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:               "anyhost",
+			metadataConsumerIDKey:             "consumer",
+			metadataExcludeHeaderMetaRegexKey: "^x-internal-.*$",
+		},
+	}}
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
+
+	topic := "excludetest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic: topic,
+		Data:  []byte("test message"),
+		Metadata: map[string]string{
+			"traceparent":       "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+			"x-internal-secret": "nope",
+			"x-custom":          "foo",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, amqp.Table{
+		"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"x-custom":    "foo",
+	}, broker.lastMsgMetadata.Headers)
 }
 
 func TestPublishMessagePropertiesToMetadataFlag(t *testing.T) {

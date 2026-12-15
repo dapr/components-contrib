@@ -271,3 +271,13 @@ metadata:
       Whether to publish AMQP message properties (headers, message ID, etc.) to the metadata.
     default: '"false"'
     example: '"true", "false"'
+  - name: excludeHeaderMetaRegex
+    type: string
+    description: |
+      A regular expression matching publish request metadata keys that must not be
+      set as AMQP message headers. By default all request metadata is set as headers,
+      except the keys Dapr and the component consume themselves (rawPayload,
+      routingKey, ttl, ttlInSeconds, priority, contentType, messageID,
+      correlationID and type), which are never set as headers.
+    default: '""'
+    example: '"^x-internal-.*$"'

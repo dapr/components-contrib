@@ -238,7 +238,6 @@ func parseConnectionString(meta oracleDatabaseMetadata) (string, error) {
 
 	if meta.OracleWalletLocation != "" {
 		options["WALLET"] = meta.OracleWalletLocation
-		options["TRACE FILE"] = "trace.log"
 		options["SSL"] = "enable"
 		options["SSL Verify"] = "false"
 	}

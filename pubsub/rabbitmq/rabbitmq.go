@@ -117,6 +117,18 @@ type rabbitMQChannelBroker interface {
 // interface used to allow unit testing.
 type rabbitMQConnectionBroker interface {
 	Close() error
+	// MaxFrameSize returns the negotiated maximum frame size in bytes, or 0 if
+	// there is no limit.
+	MaxFrameSize() int
+}
+
+// amqpConnection adapts *amqp.Connection to rabbitMQConnectionBroker.
+type amqpConnection struct {
+	*amqp.Connection
+}
+
+func (c amqpConnection) MaxFrameSize() int {
+	return c.Config.FrameSize
 }
 
 // NewRabbitMQ creates a new RabbitMQ pub/sub.
@@ -159,7 +171,7 @@ func dial(protocol, uri, clientName string, heartBeat time.Duration, tlsCfg *tls
 		return nil, nil, err
 	}
 
-	return conn, ch, nil
+	return amqpConnection{conn}, ch, nil
 }
 
 // Init does metadata parsing and connection creation.
@@ -260,11 +272,14 @@ const (
 	cloudEventMetadataPrefix = "cloudevent."
 	// maxHeaderKeyLength is the maximum length of an AMQP field-table key.
 	maxHeaderKeyLength = 255
-	// maxPublishHeadersSize is the maximum estimated size of the encoded
-	// headers table. It is kept below the default frame_max of RabbitMQ
-	// (131072 bytes): a larger content header frame makes the broker close the
-	// connection.
-	maxPublishHeadersSize = 120 * 1024
+	// defaultMaxPublishHeadersSize is the maximum estimated size of the encoded
+	// headers table when the negotiated frame size is unknown. It is below the
+	// default frame_max of RabbitMQ (131072 bytes).
+	defaultMaxPublishHeadersSize = 120 * 1024
+	// framePropertiesOverhead is reserved in a frame for the frame header and the
+	// other message properties, which share the content header frame with the
+	// headers table.
+	framePropertiesOverhead = 1024
 )
 
 // publishHeaders builds the AMQP headers for a publish request from its
@@ -272,8 +287,8 @@ const (
 // starting with "cloudevent.", empty values, keys longer than 255 bytes
 // (which AMQP cannot encode) and keys matching the excludeHeaderMetaRegex
 // component metadata. It returns nil when there is nothing to set and an error
-// when the headers are too large to be sent.
-func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) (amqp.Table, error) {
+// when the headers are larger than maxSize bytes, which cannot be sent.
+func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string, maxSize int) (amqp.Table, error) {
 	var (
 		headers amqp.Table
 		size    int
@@ -292,8 +307,8 @@ func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) (amqp.Table, er
 		}
 		// key (1 + len), value type (1), value (4 + len)
 		size += len(k) + len(v) + 6
-		if size > maxPublishHeadersSize {
-			return nil, fmt.Errorf("%s publish metadata set as headers exceeds the maximum size of %d bytes", errorMessagePrefix, maxPublishHeadersSize)
+		if size > maxSize {
+			return nil, fmt.Errorf("%s publish metadata set as headers exceeds the maximum size of %d bytes", errorMessagePrefix, maxSize)
 		}
 		if headers == nil {
 			headers = make(amqp.Table, len(reqMetadata))
@@ -304,13 +319,28 @@ func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string) (amqp.Table, er
 	return headers, nil
 }
 
+// maxPublishHeadersSize returns the maximum size of the headers table, derived
+// from the frame size negotiated with the broker.
+func (r *rabbitMQ) maxPublishHeadersSize() int {
+	r.channelMutex.RLock()
+	defer r.channelMutex.RUnlock()
+
+	if r.connection != nil {
+		if frameSize := r.connection.MaxFrameSize(); frameSize > framePropertiesOverhead {
+			return frameSize - framePropertiesOverhead
+		}
+	}
+
+	return defaultMaxPublishHeadersSize
+}
+
 func isNonHeaderPublishKey(key string) bool {
 	return slices.ContainsFunc(nonHeaderPublishKeys, func(k string) bool {
 		return strings.EqualFold(k, key)
 	})
 }
 
-func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) (rabbitMQChannelBroker, int, error) {
+func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest, headers amqp.Table) (rabbitMQChannelBroker, int, error) {
 	r.channelMutex.Lock()
 	defer r.channelMutex.Unlock()
 
@@ -350,12 +380,7 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 	// Pass the request metadata through as AMQP message headers. This lets
 	// callers propagate values such as traceparent/tracestate or custom headers
 	// to consumers and headers exchanges.
-	if r.metadata.PublishMetadataAsHeaders {
-		p.Headers, err = r.publishHeaders(req.Metadata)
-		if err != nil {
-			return r.channel, r.connectionCount, err
-		}
-	}
+	p.Headers = headers
 
 	priority, ok, err := metadata.TryGetPriority(req.Metadata)
 	if err != nil {
@@ -404,10 +429,20 @@ func (r *rabbitMQ) Publish(ctx context.Context, req *pubsub.PublishRequest) erro
 
 	r.logger.Debugf("%s publishing message to %s", logMessagePrefix, req.Topic)
 
+	// Build and validate the headers once: a failure here cannot be fixed by a retry.
+	var headers amqp.Table
+	if r.metadata.PublishMetadataAsHeaders {
+		var err error
+		headers, err = r.publishHeaders(req.Metadata, r.maxPublishHeadersSize())
+		if err != nil {
+			return pubsub.NewTerminalError(err)
+		}
+	}
+
 	attempt := 0
 	for {
 		attempt++
-		channel, connectionCount, err := r.publishSync(ctx, req)
+		channel, connectionCount, err := r.publishSync(ctx, req, headers)
 		if err == nil {
 			return nil
 		}

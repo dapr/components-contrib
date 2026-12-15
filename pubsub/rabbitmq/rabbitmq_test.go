@@ -783,6 +783,7 @@ type declaredExchange struct {
 }
 
 type rabbitMQInMemoryBroker struct {
+	frameSize            int
 	buffer               chan amqp.Delivery
 	declaredQueues       []string
 	declaredQueueArgs    map[string]amqp.Table
@@ -895,6 +896,10 @@ func (r *rabbitMQInMemoryBroker) ExchangeDeclarePassive(name string, kind string
 
 func (r *rabbitMQInMemoryBroker) Confirm(noWait bool) error {
 	return nil
+}
+
+func (r *rabbitMQInMemoryBroker) MaxFrameSize() int {
+	return r.frameSize
 }
 
 func (r *rabbitMQInMemoryBroker) Close() error {
@@ -1139,7 +1144,7 @@ func TestPublishHeadersUnsafeKeys(t *testing.T) {
 			strings.Repeat("k", 256): "too long",
 			strings.Repeat("k", 255): "ok",
 			"x-custom":               "foo",
-		})
+		}, defaultMaxPublishHeadersSize)
 		require.NoError(t, err)
 		assert.Equal(t, amqp.Table{strings.Repeat("k", 255): "ok", "x-custom": "foo"}, headers)
 	})
@@ -1149,7 +1154,7 @@ func TestPublishHeadersUnsafeKeys(t *testing.T) {
 		for i := range 10 {
 			md[fmt.Sprintf("k%d", i)] = strings.Repeat("v", 20*1024)
 		}
-		headers, err := r.publishHeaders(md)
+		headers, err := r.publishHeaders(md, defaultMaxPublishHeadersSize)
 		require.Error(t, err)
 		assert.Nil(t, headers)
 	})
@@ -1819,4 +1824,40 @@ func (f fakeConfirmation) Wait() bool { return f.acked }
 func TestConfirmationError(t *testing.T) {
 	require.NoError(t, confirmationError(fakeConfirmation{acked: true}))
 	require.Error(t, confirmationError(fakeConfirmation{acked: false}))
+}
+
+// TestPublishHeadersFrameSize tests that the headers size limit follows the negotiated frame size
+// and that an oversized table fails the publish with a terminal error without retrying.
+func TestPublishHeadersFrameSize(t *testing.T) {
+	broker := newBroker()
+	broker.frameSize = 64 * 1024
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:        "anyhost",
+			metadataConsumerIDKey:      "consumer",
+			"publishMetadataAsHeaders": "true",
+		},
+	}}))
+	assert.Equal(t, 64*1024-framePropertiesOverhead, pubsubRabbitMQ.maxPublishHeadersSize())
+
+	topic := "frametest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	// 80 KiB fits the default limit but not the negotiated one
+	err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"x-custom": strings.Repeat("v", 80*1024)},
+	})
+	require.Error(t, err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	require.NoError(t, pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"x-custom": strings.Repeat("v", 1024)},
+	}))
 }

@@ -279,8 +279,9 @@ metadata:
       exchanges. Keys that Dapr or the component consume themselves (rawPayload,
       routingKey, ttl, ttlInSeconds, priority, contentType, messageID, correlationID,
       type, pubsubName, CC, BCC and keys starting with "cloudevent."), empty values and
-      keys longer than 255 bytes are never set as headers. Publishing fails if the
-      headers exceed 120 KiB.
+      keys longer than 255 bytes are never set as headers. Publishing fails, without
+      retrying, if the headers do not fit in a frame of the size negotiated with the broker
+      (frame_max).
     default: '"false"'
     example: '"true", "false"'
   - name: excludeHeaderMetaRegex

@@ -28,6 +28,7 @@ import (
 	"github.com/lestrrat-go/jwx/v3/jwt"
 
 	"github.com/dapr/components-contrib/common/httputils"
+	_ "github.com/dapr/components-contrib/common/jwkcompat"
 	contribMetadata "github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/middleware"
 	"github.com/dapr/kit/logger"
@@ -75,7 +76,7 @@ func (m *Middleware) GetHandler(ctx context.Context, metadata middleware.Metadat
 	// Create a JWKS cache that is refreshed automatically
 	resource, err := httprc.NewResource[jwk.Set](meta.JWKSURL, jwk.Transformer{},
 		httprc.WithMinInterval(minRefreshInterval),
-		httprc.WithHTTPClient(http.DefaultClient),
+		httprc.WithHTTPClient(jwk.DefaultHTTPClient()),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JWKS resource: %w", err)

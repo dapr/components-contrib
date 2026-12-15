@@ -17,6 +17,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +53,13 @@ func TestGetHandler(t *testing.T) {
 	// The key in the JWKS has no "alg": the algorithm must be inferred from the key
 	jwks := jwk.NewSet()
 	require.NoError(t, jwks.AddKey(pubKey))
+	// A legacy RSA key under 2048 bits must not make the whole JWKS fail to parse
+	legacyPk, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // the legacy key size is what this checks
+	require.NoError(t, err)
+	legacyKey, err := jwk.Import(legacyPk.Public())
+	require.NoError(t, err)
+	require.NoError(t, legacyKey.Set(jwk.KeyIDKey, "legacy"))
+	require.NoError(t, jwks.AddKey(legacyKey))
 	jwksJSON, err := json.Marshal(jwks)
 	require.NoError(t, err)
 

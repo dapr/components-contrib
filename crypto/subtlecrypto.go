@@ -19,6 +19,7 @@ import (
 
 	"github.com/lestrrat-go/jwx/v3/jwk"
 
+	_ "github.com/dapr/components-contrib/common/jwkcompat"
 	"github.com/dapr/components-contrib/metadata"
 )
 

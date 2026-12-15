@@ -39,6 +39,7 @@ import (
 
 	"github.com/dapr/components-contrib/bindings"
 	azauth "github.com/dapr/components-contrib/common/authentication/azure"
+	_ "github.com/dapr/components-contrib/common/jwkcompat"
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/kit/logger"
@@ -234,7 +235,7 @@ func (a *AzureEventGrid) initJWKSCache(ctx context.Context) error {
 	const minRefreshInterval = 15 * time.Minute
 	resource, err := httprc.NewResource[jwk.Set](jwkURL, jwk.Transformer{},
 		httprc.WithMinInterval(minRefreshInterval),
-		httprc.WithHTTPClient(http.DefaultClient),
+		httprc.WithHTTPClient(jwk.DefaultHTTPClient()),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create JWKS resource: %w", err)

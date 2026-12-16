@@ -51,17 +51,20 @@ type resolver struct {
 	db             *sql.DB
 	gc             commonsql.GarbageCollector
 	registrationID string
-	renewing       atomic.Bool
 	closed         atomic.Bool
-	closeCh        chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
 	wg             sync.WaitGroup
 }
 
 // NewResolver creates a name resolver that is based on a SQLite DB.
 func NewResolver(logger logger.Logger) nameresolution.Resolver {
+	// Canceled by Close to stop the renewal loop, including a renewal that is in progress
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &resolver{
-		logger:  logger,
-		closeCh: make(chan struct{}),
+		logger:    logger,
+		runCtx:    runCtx,
+		runCancel: runCancel,
 	}
 }
 
@@ -199,20 +202,39 @@ func (s *resolver) renewRegistration() {
 	t := time.NewTimer(firstRenewalDelay(d))
 	defer t.Stop()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	for {
 		select {
-		case <-s.closeCh:
+		case <-s.runCtx.Done():
 			// Component is closing
 			s.logger.Debug("Stopped renewing host registration: component is closing")
 			return
 
 		case <-t.C:
-			// Renew on the timer
+			// Reset the timer before renewing, so the time a renewal takes does not delay the next one
+			// If the timer fires during a slow renewal, the next renewal starts as soon as this one ends
 			t.Reset(d)
-			s.startRenewal(ctx, addr)
+
+			err := s.doRenewRegistration(s.runCtx, addr)
+			switch {
+			case err == nil:
+				// Renewed
+
+			case errors.Is(err, errRegistrationLost):
+				// This means that our registration has been taken over by another host
+				// It should never happen unless there's something really bad going on
+				// Panicking here to force a restart of Dapr
+				s.logger.Errorf("Failed to update host registration: %v", err)
+				s.logger.Fatalf("Host registration lost")
+
+			case s.runCtx.Err() != nil:
+				// Close canceled the renewal, so this is not a failure
+				s.logger.Debug("Stopped renewing host registration: component is closing")
+				return
+
+			default:
+				// Log the error and try again at the next tick
+				s.logger.Errorf("Failed to update host registration: %v", err)
+			}
 		}
 	}
 }
@@ -223,36 +245,6 @@ func firstRenewalDelay(d time.Duration) time.Duration {
 		return d
 	}
 	return d - rand.N(d/2+1) //nolint:gosec // Jitter does not need a secure random source
-}
-
-// startRenewal renews the registration in a background goroutine
-// It does nothing and returns false if the previous renewal is still running
-// The period (UpdateInterval - Timeout) can be shorter than Timeout, so a slow renewal can still be running at the next tick
-func (s *resolver) startRenewal(ctx context.Context, addr string) bool {
-	if !s.renewing.CompareAndSwap(false, true) {
-		s.logger.Debug("Skipped host registration renewal: the previous renewal is still running")
-		return false
-	}
-
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		defer s.renewing.Store(false)
-
-		err := s.doRenewRegistration(ctx, addr)
-		if err != nil {
-			// Log errors
-			s.logger.Errorf("Failed to update host registration: %v", err)
-
-			if errors.Is(err, errRegistrationLost) {
-				// This means that our registration has been taken over by another host
-				// It should never happen unless there's something really bad going on
-				// Panicking here to force a restart of Dapr
-				s.logger.Fatalf("Host registration lost")
-			}
-		}
-	}()
-	return true
 }
 
 func (s *resolver) doRenewRegistration(ctx context.Context, addr string) error {
@@ -348,7 +340,7 @@ func (s *resolver) Close() (err error) {
 		return nil
 	}
 
-	close(s.closeCh)
+	s.runCancel()
 	s.wg.Wait()
 
 	errs := make([]error, 0)

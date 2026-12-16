@@ -63,9 +63,10 @@ func TestGetHandler(t *testing.T) {
 	jwksJSON, err := json.Marshal(jwks)
 	require.NoError(t, err)
 
-	var requests atomic.Int32
+	var requests, misses atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/jwks.json" {
+			misses.Add(1)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -88,7 +89,7 @@ func TestGetHandler(t *testing.T) {
 	t.Run("JWKS endpoint failure is returned at init", func(t *testing.T) {
 		_, err = getHandler("/notfound")
 		require.ErrorContains(t, err, "failed to fetch JWKS")
-		assert.Equal(t, int32(0), requests.Load())
+		assert.Equal(t, int32(1), misses.Load(), "a failing JWKS endpoint must be fetched exactly once at init")
 	})
 
 	handler, err := getHandler("/jwks.json")

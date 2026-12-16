@@ -155,6 +155,10 @@ linters:
               desc: must use github.com/lestrrat-go/jwx/v3
             - pkg: github.com/lestrrat-go/jwx/jwt
               desc: must use github.com/lestrrat-go/jwx/v3
+            - pkg: github.com/lestrrat-go/jwx/v2
+              desc: must use github.com/lestrrat-go/jwx/v3
+            - pkg: github.com/lestrrat-go/httprc$
+              desc: must use github.com/lestrrat-go/httprc/v3
             - pkg: github.com/labstack/gommon/log
               desc: must use github.com/dapr/kit/logger
             - pkg: github.com/gobuffalo/logger

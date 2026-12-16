@@ -14,9 +14,11 @@ limitations under the License.
 package crypto
 
 import (
+	gocrypto "crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"testing"
 
@@ -71,4 +73,48 @@ func TestJWKWrapsSubtleCryptoKeys(t *testing.T) {
 func TestParseJWKRejectsMalformedInput(t *testing.T) {
 	_, err := ParseJWK([]byte("not a key"))
 	require.Error(t, err)
+}
+
+func TestExportJWKToGoCryptoInterfaces(t *testing.T) {
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	symmetric := make([]byte, 32)
+	_, err = rand.Read(symmetric)
+	require.NoError(t, err)
+
+	t.Run("RSA public key into *crypto.PublicKey", func(t *testing.T) {
+		key, err := ImportJWK(&rsaPriv.PublicKey)
+		require.NoError(t, err)
+		var got gocrypto.PublicKey
+		require.NoError(t, ExportJWK(key, &got))
+		gotRSA, ok := got.(*rsa.PublicKey)
+		require.True(t, ok, "got %T", got)
+		assert.True(t, rsaPriv.PublicKey.Equal(gotRSA))
+	})
+
+	t.Run("RSA private key into *crypto.PrivateKey", func(t *testing.T) {
+		key, err := ImportJWK(rsaPriv)
+		require.NoError(t, err)
+		var got gocrypto.PrivateKey
+		require.NoError(t, ExportJWK(key, &got))
+		gotRSA, ok := got.(*rsa.PrivateKey)
+		require.True(t, ok, "got %T", got)
+		assert.True(t, rsaPriv.Equal(gotRSA))
+	})
+
+	t.Run("symmetric key into *crypto.PublicKey", func(t *testing.T) {
+		key, err := ImportJWK(symmetric)
+		require.NoError(t, err)
+		var got gocrypto.PublicKey
+		require.NoError(t, ExportJWK(key, &got))
+		assert.Equal(t, symmetric, got)
+	})
+
+	t.Run("RSA public key into *rsa.PublicKey", func(t *testing.T) {
+		key, err := ImportJWK(&rsaPriv.PublicKey)
+		require.NoError(t, err)
+		var got rsa.PublicKey
+		require.NoError(t, ExportJWK(key, &got))
+		assert.True(t, rsaPriv.PublicKey.Equal(&got))
+	})
 }

@@ -20,10 +20,11 @@ import (
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
 	"github.com/dapr/components-contrib/metadata"
+	internals "github.com/dapr/kit/crypto"
 	"github.com/dapr/kit/logger"
 )
 
-// jwx v3 fails to parse a JWKS if a key has an "alg" it does not know, such as the Dapr name A256CBC.
+// Without kit's registration of the Dapr alg names, such as A256CBC, jwx v3 keeps this key as a jwk.UnsupportedKey and Encrypt fails.
 func TestJWKSWithDaprAlgorithmName(t *testing.T) {
 	c := NewJWKSCrypto(logger.NewLogger("test"))
 	require.NoError(t, c.Init(t.Context(), contribCrypto.Metadata{Base: metadata.Base{
@@ -35,4 +36,22 @@ func TestJWKSWithDaprAlgorithmName(t *testing.T) {
 
 	_, _, err := c.Encrypt(t.Context(), []byte("hello"), "A256CBC", "aes", make([]byte, 16), nil)
 	require.NoError(t, err)
+}
+
+func TestKEMAlgorithmsUnsupported(t *testing.T) {
+	c := NewJWKSCrypto(logger.NewLogger("test"))
+	require.NoError(t, c.Init(t.Context(), contribCrypto.Metadata{Base: metadata.Base{
+		Properties: map[string]string{
+			"jwks": `{"keys":[{"kty":"oct","kid":"aes","k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}`,
+		},
+	}}))
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+
+	for _, alg := range internals.SupportedKEMAlgorithms() {
+		require.NotContains(t, c.SupportedEncryptionAlgorithms(), alg)
+		_, _, err := c.Encrypt(t.Context(), []byte("hello"), alg, "aes", nil, nil)
+		require.EqualError(t, err, "algorithm '"+alg+"' is not supported by this component")
+		_, err = c.UnwrapKey(t.Context(), []byte("hello"), alg, "aes", nil, nil, nil)
+		require.EqualError(t, err, "algorithm '"+alg+"' is not supported by this component")
+	}
 }

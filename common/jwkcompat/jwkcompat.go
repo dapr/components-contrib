@@ -19,6 +19,13 @@ import "github.com/lestrrat-go/jwx/v3/jwk"
 
 func init() {
 	// jwx v3 rejects RSA keys under 2048 bits and "use" values other than
-	// "sig" and "enc", and fails a whole JWKS that holds one such key.
-	jwk.Configure(jwk.WithMinRSAModulusBits(0), jwk.WithStrictKeyUsage(false))
+	// "sig" and "enc", and fails a whole JWKS that holds one key it cannot
+	// parse, such as an unknown curve or "alg", or a malformed "x5c". With
+	// these options such a key is kept as a jwk.UnsupportedKey and the rest
+	// of the set still works.
+	jwk.Configure(
+		jwk.WithMinRSAModulusBits(0),
+		jwk.WithStrictKeyUsage(false),
+		jwk.WithStrictKeySetParsing(false),
+	)
 }

@@ -75,6 +75,7 @@ func New(logger logger.Logger) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:          logger,
 		migratorFactory: newMigration,
@@ -698,4 +699,62 @@ func (s *SQLServer) CleanupExpired() error {
 		return s.gc.CleanupExpired()
 	}
 	return nil
+}
+
+func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
+
+	args := []any{sql.Named("pat", req.Pattern)}
+
+	var pageSize uint32
+	top := ""
+	if req.PageSize != nil && *req.PageSize > 0 {
+		pageSize = *req.PageSize
+		// Fetch one extra row to know whether there is a next page.
+		top = `TOP (@take) `
+		args = append(args, sql.Named("take", int64(pageSize)+1))
+	}
+
+	seek := ""
+	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
+		seek = ` AND [Key] > @token`
+		args = append(args, sql.Named("token", *req.ContinuationToken))
+	}
+
+	// Only the table name and fixed fragments are interpolated; values are bound parameters.
+	//nolint:gosec
+	query := fmt.Sprintf(
+		`SELECT %sCAST([Key] AS NVARCHAR(MAX)) FROM %s WHERE [Key] LIKE @pat ESCAPE '\' AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())%s ORDER BY [Key] ASC`,
+		top, s.tableFullName(), seek)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := make([]string, 0, 256)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	resp := &state.KeysLikeResponse{}
+	//nolint:gosec
+	if pageSize > 0 && uint32(len(keys)) > pageSize {
+		keys = keys[:pageSize]
+		// The next page seeks with [Key] > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
+	}
+	resp.Keys = keys
+	return resp, nil
 }

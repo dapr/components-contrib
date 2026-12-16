@@ -270,7 +270,7 @@ func ParseClientFromProperties(properties map[string]string, componentType metad
 	// start the token refresh goroutine
 
 	if settings.UseEntraID {
-		go runTokenRefreshLoop(c, settings.Username, entraIDTokenExpiry, logger, "entraID", settings.fetchToken)
+		go runTokenRefreshLoop(c, settings.Username, entraIDTokenExpiry, logger, "entraID", settings.fetchToken) //nolint:gosec // G118: the token refresh loop runs for the life of the client, not of the init context.
 	}
 	if settings.UseOIDC {
 		StartOIDCTokenRefreshBackgroundRoutine(c, settings.Username, oidcTokenExpiry, oidcTokenSource, logger)

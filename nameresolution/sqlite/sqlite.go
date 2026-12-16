@@ -108,7 +108,7 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
 	}
 
 	s.wg.Add(1)
-	go s.renewRegistration()
+	go s.renewRegistration() //nolint:gosec // G118: the registration is renewed until Close, not for the life of the init context.
 
 	return nil
 }

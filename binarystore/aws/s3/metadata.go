@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"strings"
 
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+
 	"github.com/dapr/components-contrib/binarystore"
 	kitmd "github.com/dapr/kit/metadata"
 )
@@ -41,6 +43,12 @@ type s3Metadata struct {
 	// Larger parts raise the maximum uploadable object size (10,000 parts per
 	// upload) at the cost of more memory per in-flight upload.
 	PartSize kitmd.ByteSize `json:"partSize" mapstructure:"partSize"`
+	// ServerSideEncryption is sent as the x-amz-server-side-encryption header
+	// on every upload. Empty means no header is sent.
+	ServerSideEncryption string `json:"serverSideEncryption" mapstructure:"serverSideEncryption"`
+	// SSEKMSKeyID is sent as the x-amz-server-side-encryption-aws-kms-key-id
+	// header. Only valid with a KMS ServerSideEncryption value.
+	SSEKMSKeyID string `json:"sseKmsKeyId" mapstructure:"sseKmsKeyId"`
 
 	partSizeBytes int64
 }
@@ -65,6 +73,18 @@ func parseMetadata(meta map[string]string) (*s3Metadata, error) {
 
 	if m.Bucket == "" {
 		return nil, errors.New("missing or empty bucket field from metadata")
+	}
+
+	switch tmtypes.ServerSideEncryption(m.ServerSideEncryption) {
+	case "", tmtypes.ServerSideEncryptionAes256:
+		if m.SSEKMSKeyID != "" {
+			return nil, fmt.Errorf("sseKmsKeyId requires serverSideEncryption to be %q or %q",
+				tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
+		}
+	case tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse:
+	default:
+		return nil, fmt.Errorf("invalid serverSideEncryption %q: must be %q, %q or %q", m.ServerSideEncryption,
+			tmtypes.ServerSideEncryptionAes256, tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
 	}
 
 	if m.DisableSSL && m.Endpoint != "" && !strings.HasPrefix(m.Endpoint, "http://") && !strings.HasPrefix(m.Endpoint, "https://") {

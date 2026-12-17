@@ -64,6 +64,29 @@ metadata:
     type: bool
     default: 'false'
     example: '"true", "false"'
+  - name: serverSideEncryption
+    required: false
+    description: |
+      Server-side encryption algorithm requested for every object uploaded by the `create`
+      and `bulkCreate` operations, sent as the `x-amz-server-side-encryption` header.
+      When not set, no header is sent and the bucket's default encryption applies.
+      Can be overridden per request with the `serverSideEncryption` request metadata.
+    type: string
+    allowedValues:
+      - "AES256"
+      - "aws:kms"
+      - "aws:kms:dsse"
+    example: '"aws:kms"'
+  - name: sseKmsKeyId
+    required: false
+    description: |
+      ID, ARN or alias of the KMS key used to encrypt uploaded objects, sent as the
+      `x-amz-server-side-encryption-aws-kms-key-id` header. Only valid when
+      `serverSideEncryption` is `aws:kms` or `aws:kms:dsse`. When not set, S3 uses the
+      AWS managed key (`aws/s3`).
+      Can be overridden per request with the `sseKmsKeyId` request metadata.
+    type: string
+    example: '"arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"'
   - name: disableSSL
     description: |
       Allows to connect to non-`https://` endpoints. Takes precedence over `disableTLS` if both are set.

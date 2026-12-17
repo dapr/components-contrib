@@ -27,6 +27,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -80,9 +81,11 @@ type s3StoreClient interface {
 }
 
 type awsS3Client struct {
-	bucket   string
-	s3Client *s3.Client
-	tmClient *transfermanager.Client
+	bucket               string
+	serverSideEncryption tmtypes.ServerSideEncryption
+	sseKMSKeyID          string
+	s3Client             *s3.Client
+	tmClient             *transfermanager.Client
 }
 
 // NewAWSS3 returns a new AWSS3 binary store.
@@ -133,8 +136,10 @@ func (s *AWSS3) Init(ctx context.Context, md binarystore.Metadata) error {
 	s.metadata = m
 	s.maxObjectSize = effectiveMaxObjectSize(m.partSizeBytes)
 	s.client = &awsS3Client{
-		bucket:   m.Bucket,
-		s3Client: s3Client,
+		bucket:               m.Bucket,
+		serverSideEncryption: tmtypes.ServerSideEncryption(m.ServerSideEncryption),
+		sseKMSKeyID:          m.SSEKMSKeyID,
+		s3Client:             s3Client,
 		// Part size and concurrency are set explicitly so buffering matches
 		// the other binary store providers rather than the SDK defaults.
 		tmClient: transfermanager.New(s3Client, func(o *transfermanager.Options) {
@@ -279,6 +284,12 @@ func (c *awsS3Client) putObject(ctx context.Context, name string, data io.Reader
 	}
 	if !overwrite {
 		input.IfNoneMatch = ptr.Of("*")
+	}
+	if c.serverSideEncryption != "" {
+		input.ServerSideEncryption = c.serverSideEncryption
+	}
+	if c.sseKMSKeyID != "" {
+		input.SSEKMSKeyID = ptr.Of(c.sseKMSKeyID)
 	}
 
 	_, err := c.tmClient.UploadObject(ctx, input)

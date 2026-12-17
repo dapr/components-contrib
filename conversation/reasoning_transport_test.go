@@ -18,8 +18,10 @@ package conversation
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -221,5 +223,83 @@ func TestReasoningFieldResponse(t *testing.T) {
 		stream := "data: " + ollamaReply + "\n\n"
 		assert.True(t, bytes.Equal([]byte(stream), receiveThrough(t, ReasoningField, http.StatusOK, "text/event-stream", stream)), "the body must be returned byte for byte")
 		assert.True(t, bytes.Equal([]byte(ollamaReply), receiveThrough(t, ReasoningField, http.StatusBadRequest, "application/json", ollamaReply)), "the body must be returned byte for byte")
+	})
+}
+
+// errReader fails every read.
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+func (errReader) Close() error { return nil }
+
+func TestReasoningFieldEdgeCases(t *testing.T) {
+	t.Run("a client without a transport uses the default one", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Contains(t, string(raw), `"reasoning":"thought 1"`)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[]}`))
+		}))
+		defer server.Close()
+
+		client := WithReasoningField(&http.Client{}, ReasoningField)
+		ctx := ContextWithAssistantReasoning(t.Context(), []string{"thought 1"})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(chatRequest))
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	})
+
+	t.Run("a transport error is returned", func(t *testing.T) {
+		client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})}, ReasoningField)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://llm.test/v1/chat/completions", strings.NewReader(chatRequest))
+		require.NoError(t, err)
+		resp, err := client.Do(req) //nolint:bodyclose // there is no response
+		require.ErrorContains(t, err, "connection refused")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("a request body that cannot be read fails the request", func(t *testing.T) {
+		client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			require.Fail(t, "the request must not be sent")
+			return nil, nil
+		})}, ReasoningField)
+		ctx := ContextWithAssistantReasoning(t.Context(), []string{"thought 1"})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://llm.test/v1/chat/completions", errReader{})
+		require.NoError(t, err)
+		resp, err := client.Do(req) //nolint:bodyclose // there is no response
+		require.ErrorContains(t, err, "read failed")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("a response body that cannot be read fails the request", func(t *testing.T) {
+		client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       errReader{},
+			}, nil
+		})}, ReasoningField)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://llm.test/v1/chat/completions", strings.NewReader(chatRequest))
+		require.NoError(t, err)
+		resp, err := client.Do(req) //nolint:bodyclose // there is no response
+		require.ErrorContains(t, err, "read failed")
+		assert.Nil(t, resp)
+	})
+
+	t.Run("a response that is not a chat completion is returned as is", func(t *testing.T) {
+		for _, reply := range []string{
+			`not json`,
+			`{"error":{"message":"model not found"}}`,
+			`{"choices":"nope"}`,
+			`{"choices":[{"message":"nope"}]}`,
+		} {
+			assert.True(t, bytes.Equal([]byte(reply), receiveThrough(t, ReasoningField, http.StatusOK, "application/json", reply)), "the body must be returned byte for byte: %s", reply)
+		}
 	})
 }

@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/sijms/go-ora/v2/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -79,6 +80,32 @@ func TestETagSkipsExpiredRows(t *testing.T) {
 			state.DeleteRequest{Key: "b", ETag: ptr.Of("e")},
 		}})
 		requireETagMismatch(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestFirstWriteOnExistingKey(t *testing.T) {
+	const insertSQL = `INSERT INTO state`
+	req := &state.SetRequest{Key: "a", Value: "a", Options: state.SetStateOption{Concurrency: state.FirstWrite}}
+
+	t.Run("unique constraint violation is an etag mismatch", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		mock.ExpectExec(insertSQL).WillReturnError(&network.OracleError{ErrCode: 1, ErrMsg: "ORA-00001: unique constraint violated"})
+
+		err := s.Set(t.Context(), req)
+		requireETagMismatch(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("other errors are returned unchanged", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		oErr := &network.OracleError{ErrCode: 942, ErrMsg: "ORA-00942: table or view does not exist"}
+		mock.ExpectExec(insertSQL).WillReturnError(oErr)
+
+		err := s.Set(t.Context(), req)
+		require.ErrorIs(t, err, oErr)
+		var etagErr *state.ETagError
+		require.NotErrorAs(t, err, &etagErr)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

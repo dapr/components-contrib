@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/uuid"
 	goora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/network"
 )
 
 const (
@@ -318,6 +319,9 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 				WHEN NOT MATCHED THEN INSERT (t.key, t.value, t.binary_yn, t.etag, t.expiration_time) VALUES (new_state_to_store.key, new_state_to_store.value, new_state_to_store.binary_yn, new_state_to_store.etag, ` + ttlStatement + ` ) `
 		}
 		result, err = db.ExecContext(ctx, stmt, req.Key, value, binaryYN, etag)
+		if req.Options.Concurrency == state.FirstWrite && isFirstWriteConflict(err) {
+			return state.NewETagError(state.ETagMismatch, err)
+		}
 	} else {
 		// When first write policy is indicated, an existing record has to be updated - one that has the etag provided.
 		updateStatement := `UPDATE ` + o.metadata.TableName + ` SET
@@ -339,12 +343,19 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 		return err
 	}
 	if rows != 1 {
-		if req.HasETag() {
+		if req.HasETag() || req.Options.Concurrency == state.FirstWrite {
 			return state.NewETagError(state.ETagMismatch, err)
 		}
 		return errors.New("no item was updated")
 	}
 	return nil
+}
+
+// isFirstWriteConflict reports whether err is ORA-00001 (unique constraint violated),
+// which the first-write INSERT returns when the key already exists.
+func isFirstWriteConflict(err error) bool {
+	var oErr *network.OracleError
+	return errors.As(err, &oErr) && oErr.ErrCode == 1
 }
 
 // Get returns data from the database. If data does not exist for the key an empty state.GetResponse will be returned.

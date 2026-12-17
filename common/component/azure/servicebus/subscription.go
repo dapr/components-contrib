@@ -291,7 +291,7 @@ func (s *Subscription) ReceiveBlocking(parentCtx context.Context, handler Handle
 		if s.requireSessions {
 			s.handleMessages(ctx, msgs, handler, receiver)
 		} else {
-			go s.handleMessages(ctx, msgs, handler, receiver)
+			go s.handleMessages(ctx, msgs, handler, receiver) //nolint:gosec // G118: messages are settled with context.Background and their own timeout, even after the subscription context ends.
 		}
 	}
 }
@@ -488,7 +488,7 @@ func (s *Subscription) handleMessages(ctx context.Context, msgs []*azservicebus.
 			limitCh <- struct{}{}
 			wg.Add(1)
 
-			go func(i int) {
+			go func(i int) { //nolint:gosec // G118: messages are settled with context.Background and their own timeout, even after the subscription context ends.
 				defer func() {
 					wg.Done()
 					<-limitCh
@@ -526,7 +526,7 @@ func (s *Subscription) handleMessages(ctx context.Context, msgs []*azservicebus.
 			limitCh <- struct{}{}
 			wg.Add(1)
 
-			go func(msg *azservicebus.ReceivedMessage) {
+			go func(msg *azservicebus.ReceivedMessage) { //nolint:gosec // G118: messages are settled with context.Background and their own timeout, even after the subscription context ends.
 				defer func() {
 					wg.Done()
 					<-limitCh

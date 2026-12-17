@@ -418,7 +418,10 @@ func TestVaultTLSIgnoresSkipVerifyEnvVar(t *testing.T) {
 	transport, ok := target.client.CloneConfig().HttpClient.Transport.(*http.Transport)
 	require.True(t, ok)
 	assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
-	assert.Contains(t, transport.TLSClientConfig.NextProtos, "h2")
+	// On Go 1.27, http2.ConfigureTransport enables HTTP/2 through Protocols
+	// instead of adding "h2" to NextProtos.
+	require.NotNil(t, transport.Protocols)
+	assert.True(t, transport.Protocols.HTTP2())
 }
 
 func TestVaultSkipVerifyLogsWarning(t *testing.T) {

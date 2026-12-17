@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,7 @@ func TestIntegrationCases(t *testing.T) {
 	t.Run("Multi operations", testMultiOperations)
 	t.Run("Insert and Update Set Record Dates", testInsertAndUpdateSetRecordDates)
 	t.Run("Multiple initializations", testMultipleInitializations)
+	t.Run("KeysLike", testKeysLike)
 	t.Run("Should preserve byte data when not base64 encoded", testNonBase64ByteData)
 
 	// Run concurrent set tests 10 times
@@ -658,4 +660,54 @@ func testNonBase64ByteData(t *testing.T) {
 
 		assert.Equal(t, request.GetEventId(), response.GetEventId())
 	})
+}
+
+// testKeysLike pages through keys of every key type. With a uuid key column,
+// KeysLike must return the key as text so that it can be used as a continuation token.
+func testKeysLike(t *testing.T) {
+	tests := []struct {
+		name   string
+		kt     KeyType
+		keyGen userKeyGenerator
+	}{
+		{"string key type", StringKeyType, &numbericKeyGenerator{}},
+		{"integer key type", IntegerKeyType, &numbericKeyGenerator{}},
+		{"uuid key type", UUIDKeyType, &uuidKeyGenerator{}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := getTestStoreWithKeyType(t, test.kt, "")
+
+			expected := make([]string, 5)
+			for i := range expected {
+				key := test.keyGen.NextKey()
+				require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: key, Value: user{key, "John", "Coffee"}}))
+				// SQL Server returns uuid keys in upper case.
+				expected[i] = strings.ToUpper(key)
+			}
+
+			pageSize := uint32(2)
+			var got []string
+			var token *string
+			for range expected {
+				resp, err := store.KeysLike(t.Context(), &state.KeysLikeRequest{Pattern: "%", PageSize: &pageSize, ContinuationToken: token})
+				require.NoError(t, err)
+				for _, k := range resp.Keys {
+					got = append(got, strings.ToUpper(k))
+				}
+				token = resp.ContinuationToken
+				if token == nil {
+					break
+				}
+			}
+			assert.Nil(t, token)
+			assert.ElementsMatch(t, expected, got)
+
+			// A pattern without wildcards matches only that key, also on uuid and integer columns.
+			resp, err := store.KeysLike(t.Context(), &state.KeysLikeRequest{Pattern: expected[2]})
+			require.NoError(t, err)
+			require.Len(t, resp.Keys, 1)
+			assert.Equal(t, expected[2], strings.ToUpper(resp.Keys[0]))
+		})
+	}
 }

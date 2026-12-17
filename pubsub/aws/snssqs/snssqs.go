@@ -603,7 +603,7 @@ func (s *snsSqs) consumeSubscription(ctx context.Context, queueInfo, deadLetters
 	sqsPullExponentialBackoff := s.backOffConfig.NewBackOffWithContext(ctx)
 
 	receiveMessageInput := &sqs.ReceiveMessageInput{
-		AttributeNames:      []sqsTypes.QueueAttributeName{sqsTypes.QueueAttributeNameAll},
+		AttributeNames:      []sqsTypes.QueueAttributeName{sqsTypes.QueueAttributeNameAll}, //nolint:staticcheck // SA1019: AttributeNames is deprecated in favor of MessageSystemAttributeNames. Kept to avoid a behavior change in a lint update.
 		MaxNumberOfMessages: s.metadata.MessageMaxNumber,
 		QueueUrl:            aws.String(queueInfo.url),
 		VisibilityTimeout:   s.metadata.MessageVisibilityTimeout,

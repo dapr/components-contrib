@@ -21,7 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
+
+	mssql "github.com/microsoft/go-mssqldb"
 
 	commonsql "github.com/dapr/components-contrib/common/component/sql"
 	sqltransactions "github.com/dapr/components-contrib/common/component/sql/transactions"
@@ -70,6 +73,7 @@ func New(logger logger.Logger) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:          logger,
 		migratorFactory: newMigration,
@@ -211,6 +215,23 @@ func (s *SQLServer) execMultiOperation(ctx context.Context, op state.Transaction
 	}
 }
 
+func (s *SQLServer) tableFullName() string {
+	return fmt.Sprintf("[%s].[%s]", s.metadata.SchemaName, s.metadata.TableName)
+}
+
+const expireDateValue = "CASE WHEN @TTL IS NULL THEN NULL ELSE DATEADD(SECOND, CAST(@TTL AS INT), GETDATE()) END"
+
+// A concurrent first-write can insert the key between the NOT EXISTS check and the INSERT.
+func isFirstWriteConflict(err error) bool {
+	var mErr mssql.Error
+	if !errors.As(err, &mErr) {
+		return false
+	}
+	return slices.ContainsFunc(append([]mssql.Error{mErr}, mErr.All...), func(e mssql.Error) bool {
+		return e.Number == 2627 || e.Number == 2601
+	})
+}
+
 // Delete removes an entity from the store.
 func (s *SQLServer) Delete(ctx context.Context, req *state.DeleteRequest) error {
 	return s.executeDelete(ctx, s.db, req)
@@ -326,15 +347,37 @@ func (s *SQLServer) executeSet(ctx context.Context, db dbExecutor, req *state.Se
 		return fmt.Errorf("error parsing TTL: %w", ttlerr)
 	}
 
+	key := sql.Named(keyColumnName, req.Key)
+	data := sql.Named("Data", string(bytes))
+	// -1 means no expiry.
+	if ttl != nil && *ttl == -1 {
+		ttl = nil
+	}
+	ttlParam := sql.Named("TTL", ttl)
+
 	var res sql.Result
-	if req.Options.Concurrency == state.FirstWrite {
-		res, err = db.ExecContext(ctx, s.upsertCommand, sql.Named(keyColumnName, req.Key),
-			sql.Named("Data", string(bytes)), etag,
-			sql.Named("FirstWrite", 1), sql.Named("TTL", ttl))
-	} else {
-		res, err = db.ExecContext(ctx, s.upsertCommand, sql.Named(keyColumnName, req.Key),
-			sql.Named("Data", string(bytes)), etag,
-			sql.Named("FirstWrite", 0), sql.Named("TTL", ttl))
+	switch {
+	case req.HasETag():
+		res, err = db.ExecContext(ctx, `UPDATE `+s.tableFullName()+`
+			SET [Data]=@Data, [UpdateDate]=GETDATE(), [ExpireDate]=`+expireDateValue+`
+			WHERE [Key]=@Key AND [RowVersion]=@RowVersion
+				AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())`,
+			key, data, etag, ttlParam)
+	case req.Options.Concurrency == state.FirstWrite:
+		// NOCOUNT keeps the expired row's delete out of RowsAffected.
+		res, err = db.ExecContext(ctx, `SET NOCOUNT ON
+			DELETE FROM `+s.tableFullName()+` WHERE [Key]=@Key AND [ExpireDate] <= GETDATE()
+			SET NOCOUNT OFF
+			INSERT INTO `+s.tableFullName()+` ([Key], [Data], [ExpireDate])
+			SELECT @Key, @Data, `+expireDateValue+`
+			WHERE NOT EXISTS (SELECT 1 FROM `+s.tableFullName()+` WHERE [Key]=@Key)`,
+			key, data, ttlParam)
+		if isFirstWriteConflict(err) {
+			return state.NewETagError(state.ETagMismatch, err)
+		}
+	default:
+		res, err = db.ExecContext(ctx, s.upsertCommand, key, data, etag,
+			sql.Named("FirstWrite", 0), ttlParam)
 	}
 
 	if err != nil {
@@ -347,7 +390,7 @@ func (s *SQLServer) executeSet(ctx context.Context, db dbExecutor, req *state.Se
 	}
 
 	if rows != 1 {
-		if req.HasETag() {
+		if req.HasETag() || req.Options.Concurrency == state.FirstWrite {
 			return state.NewETagError(state.ETagMismatch, err)
 		}
 		return errors.New("no item was updated")
@@ -389,7 +432,7 @@ func (s *SQLServer) CleanupExpired() error {
 	return nil
 }
 
-func (s *SQLServer) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
 	if len(req.Pattern) == 0 {
 		return nil, state.ErrKeysLikeEmptyPattern
 	}
@@ -414,10 +457,10 @@ func (s *SQLServer) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*s
 	var query string
 	if req.PageSize != nil && *req.PageSize > 0 {
 		pageSize = *req.PageSize
-		take := int64(pageSize + 1)
+		take := int64(pageSize) + 1
 
 		query = fmt.Sprintf(`
-SELECT TOP (@take) [Key]
+SELECT TOP (@take) CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 
@@ -425,7 +468,7 @@ FROM %s
 	} else {
 		// No paging: return all keys (be careful on huge tables)
 		query = fmt.Sprintf(`
-SELECT [Key]
+SELECT CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 	}
@@ -454,9 +497,10 @@ FROM %s
 
 	//nolint:gosec
 	if pageSize > 0 && uint32(len(keys)) > pageSize {
-		next := keys[pageSize]
-		resp.ContinuationToken = &next
 		keys = keys[:pageSize]
+		// The next page seeks with [Key] > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
 	}
 
 	resp.Keys = append(resp.Keys, keys...)

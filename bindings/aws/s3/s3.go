@@ -90,8 +90,8 @@ type s3Metadata struct {
 	DecodeBase64   bool   `json:"decodeBase64,string" mapstructure:"decodeBase64"`
 	EncodeBase64   bool   `json:"encodeBase64,string" mapstructure:"encodeBase64"`
 	ForcePathStyle bool   `json:"forcePathStyle,string" mapstructure:"forcePathStyle"`
-	DisableSSL     bool   `json:"disableSSL,string" mapstructure:"disableSSL"`
-	InsecureSSL    bool   `json:"insecureSSL,string" mapstructure:"insecureSSL"`
+	DisableSSL     bool   `json:"disableSSL,string" mapstructure:"disableSSL" mapstructurealiases:"disableTLS" mdaliases:"disableTLS"`
+	InsecureSSL    bool   `json:"insecureSSL,string" mapstructure:"insecureSSL" mapstructurealiases:"insecureTLS" mdaliases:"insecureTLS"`
 	FilePath       string `json:"filePath" mapstructure:"filePath"   mdignore:"true"`
 	PresignTTL     string `json:"presignTTL" mapstructure:"presignTTL"  mdignore:"true"`
 	StorageClass   string `json:"storageClass" mapstructure:"storageClass"  mdignore:"true"`
@@ -184,7 +184,7 @@ func (s *AWSS3) Init(ctx context.Context, metadata bindings.Metadata) error {
 		client := &http.Client{Transport: customTransport}
 		awsCfg, err = awsCommon.NewConfig(ctx, configOpts, awsCommon.WithHTTPClient(client))
 		if err == nil {
-			s.logger.Infof("aws s3: you are using 'insecureSSL' to skip server config verify which is unsafe!")
+			s.logger.Infof("aws s3: you are using 'insecureSSL'/'insecureTLS' to skip server config verify which is unsafe!")
 		}
 	} else {
 		awsCfg, err = awsCommon.NewConfig(ctx, configOpts)

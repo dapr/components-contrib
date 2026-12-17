@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +117,18 @@ type rabbitMQChannelBroker interface {
 // interface used to allow unit testing.
 type rabbitMQConnectionBroker interface {
 	Close() error
+	// MaxFrameSize returns the negotiated maximum frame size in bytes, or 0 if
+	// there is no limit.
+	MaxFrameSize() int
+}
+
+// amqpConnection adapts *amqp.Connection to rabbitMQConnectionBroker.
+type amqpConnection struct {
+	*amqp.Connection
+}
+
+func (c amqpConnection) MaxFrameSize() int {
+	return c.Config.FrameSize
 }
 
 // NewRabbitMQ creates a new RabbitMQ pub/sub.
@@ -158,7 +171,7 @@ func dial(protocol, uri, clientName string, heartBeat time.Duration, tlsCfg *tls
 		return nil, nil, err
 	}
 
-	return conn, ch, nil
+	return amqpConnection{conn}, ch, nil
 }
 
 // Init does metadata parsing and connection creation.
@@ -231,7 +244,103 @@ func (r *rabbitMQ) reconnect(connectionCount int) error {
 	return nil
 }
 
-func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) (rabbitMQChannelBroker, int, error) {
+// nonHeaderPublishKeys are request metadata keys that Dapr or this component
+// consume themselves, either as controls (routing key, TTL, priority, raw
+// payload) or as AMQP message properties. They are never set as headers.
+// CC and BCC are sender-selected distribution headers that RabbitMQ accepts
+// only as an array; any other type makes the broker close the channel.
+// pubsubName is added by the Dapr runtime when it republishes to a dead-letter
+// topic.
+var nonHeaderPublishKeys = []string{
+	metadata.RawPayloadKey,
+	reqMetadataRoutingKey,
+	metadata.TTLMetadataKey,
+	metadata.TTLInSecondsMetadataKey,
+	metadata.PriorityMetadataKey,
+	common.MetadataKeyContentType,
+	common.MetadataKeyMessageID,
+	common.MetadataKeyCorrelationID,
+	common.MetadataKeyType,
+	"CC",
+	"BCC",
+	"pubsubName",
+}
+
+const (
+	// cloudEventMetadataPrefix is the prefix of the keys the Dapr runtime
+	// reads to override CloudEvent fields. Their values are already in the body.
+	cloudEventMetadataPrefix = "cloudevent."
+	// maxHeaderKeyLength is the maximum length of an AMQP field-table key.
+	maxHeaderKeyLength = 255
+	// defaultMaxPublishHeadersSize is the maximum estimated size of the encoded
+	// headers table when the negotiated frame size is unknown. It is below the
+	// default frame_max of RabbitMQ (131072 bytes).
+	defaultMaxPublishHeadersSize = 120 * 1024
+	// framePropertiesOverhead is reserved in a frame for the frame header and the
+	// other message properties, which share the content header frame with the
+	// headers table.
+	framePropertiesOverhead = 1024
+)
+
+// publishHeaders builds the AMQP headers for a publish request from its
+// metadata. It skips the keys in nonHeaderPublishKeys (case-insensitive), keys
+// starting with "cloudevent.", empty values, keys longer than 255 bytes
+// (which AMQP cannot encode) and keys matching the excludeHeaderMetaRegex
+// component metadata. It returns nil when there is nothing to set and an error
+// when the headers are larger than maxSize bytes, which cannot be sent.
+func (r *rabbitMQ) publishHeaders(reqMetadata map[string]string, maxSize int) (amqp.Table, error) {
+	var (
+		headers amqp.Table
+		size    int
+	)
+	for k, v := range reqMetadata {
+		if v == "" || isNonHeaderPublishKey(k) || strings.HasPrefix(k, cloudEventMetadataPrefix) {
+			continue
+		}
+		if len(k) > maxHeaderKeyLength {
+			r.logger.Debugf("%s metadata key %q is longer than %d bytes and is not set as a header", logMessagePrefix, k[:32]+"...", maxHeaderKeyLength)
+
+			continue
+		}
+		if r.metadata.excludeHeaderMetaRegex != nil && r.metadata.excludeHeaderMetaRegex.MatchString(k) {
+			continue
+		}
+		// key (1 + len), value type (1), value (4 + len)
+		size += len(k) + len(v) + 6
+		if size > maxSize {
+			return nil, fmt.Errorf("%s publish metadata set as headers exceeds the maximum size of %d bytes", errorMessagePrefix, maxSize)
+		}
+		if headers == nil {
+			headers = make(amqp.Table, len(reqMetadata))
+		}
+		headers[k] = v
+	}
+
+	return headers, nil
+}
+
+// maxPublishHeadersSize returns the maximum size of the headers table, derived
+// from the frame size negotiated with the broker.
+func (r *rabbitMQ) maxPublishHeadersSize() int {
+	r.channelMutex.RLock()
+	defer r.channelMutex.RUnlock()
+
+	if r.connection != nil {
+		if frameSize := r.connection.MaxFrameSize(); frameSize > framePropertiesOverhead {
+			return frameSize - framePropertiesOverhead
+		}
+	}
+
+	return defaultMaxPublishHeadersSize
+}
+
+func isNonHeaderPublishKey(key string) bool {
+	return slices.ContainsFunc(nonHeaderPublishKeys, func(k string) bool {
+		return strings.EqualFold(k, key)
+	})
+}
+
+func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest, headers amqp.Table) (rabbitMQChannelBroker, int, error) {
 	r.channelMutex.Lock()
 	defer r.channelMutex.Unlock()
 
@@ -268,6 +377,11 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 		Expiration:   expiration,
 	}
 
+	// Pass the request metadata through as AMQP message headers. This lets
+	// callers propagate values such as traceparent/tracestate or custom headers
+	// to consumers and headers exchanges.
+	p.Headers = headers
+
 	priority, ok, err := metadata.TryGetPriority(req.Metadata)
 	if err != nil {
 		r.logger.Warnf("%s publishing to %s failed to parse priority: %v, it is ignored.", logMessagePrefix, req.Topic, err)
@@ -289,14 +403,23 @@ func (r *rabbitMQ) publishSync(ctx context.Context, req *pubsub.PublishRequest) 
 	// confirm will be nil if are not requesting publish confirmations
 	if confirm != nil {
 		// Blocks until the server confirms
-		ok := confirm.Wait()
-		if !ok {
-			err = errors.New("did not receive confirmation of publishing")
+		if err = confirmationError(confirm); err != nil {
 			r.logger.Errorf("%s publishing to %s failed: %v", logMessagePrefix, req.Topic, err)
+
+			return r.channel, r.connectionCount, err
 		}
 	}
 
 	return r.channel, r.connectionCount, nil
+}
+
+// confirmationError waits for the broker's confirmation and returns an error if the broker did not ack the message.
+func confirmationError(confirm interface{ Wait() bool }) error {
+	if !confirm.Wait() {
+		return errors.New("did not receive confirmation of publishing")
+	}
+
+	return nil
 }
 
 func (r *rabbitMQ) Publish(ctx context.Context, req *pubsub.PublishRequest) error {
@@ -306,10 +429,20 @@ func (r *rabbitMQ) Publish(ctx context.Context, req *pubsub.PublishRequest) erro
 
 	r.logger.Debugf("%s publishing message to %s", logMessagePrefix, req.Topic)
 
+	// Build and validate the headers once: a failure here cannot be fixed by a retry.
+	var headers amqp.Table
+	if r.metadata.PublishMetadataAsHeaders {
+		var err error
+		headers, err = r.publishHeaders(req.Metadata, r.maxPublishHeadersSize())
+		if err != nil {
+			return pubsub.NewTerminalError(err)
+		}
+	}
+
 	attempt := 0
 	for {
 		attempt++
-		channel, connectionCount, err := r.publishSync(ctx, req)
+		channel, connectionCount, err := r.publishSync(ctx, req, headers)
 		if err == nil {
 			return nil
 		}
@@ -410,6 +543,26 @@ func (r *rabbitMQ) prepareSubscription(channel rabbitMQChannelBroker, req pubsub
 		return r.preparePassiveSubscription(channel, req, queueName)
 	}
 
+	queueType := r.metadata.QueueType
+	if val := strings.ToLower(req.Metadata[reqMetadataQueueTypeKey]); val != "" {
+		if !queueTypeValid(val) {
+			return nil, fmt.Errorf("invalid queue type %s. Valid types are %s and %s", val, amqp.QueueTypeClassic, amqp.QueueTypeQuorum)
+		}
+		queueType = val
+	}
+
+	if queueType == amqp.QueueTypeQuorum {
+		if !r.metadata.Durable {
+			return nil, fmt.Errorf("%s quorum queues require %s to be true and queue '%s' resolved to %s: %w", errorMessagePrefix, metadataDurableKey, queueName, amqp.QueueTypeQuorum, errTerminalSubscription)
+		}
+		if r.metadata.DeleteWhenUnused {
+			return nil, fmt.Errorf("%s quorum queues require %s to be false and queue '%s' resolved to %s: %w", errorMessagePrefix, metadataDeleteWhenUnusedKey, queueName, amqp.QueueTypeQuorum, errTerminalSubscription)
+		}
+		if val, ok := req.Metadata[metadataMaxPriority]; ok && val != "" {
+			return nil, fmt.Errorf("%s %s is only supported by %s queues and queue '%s' resolved to %s: %w", errorMessagePrefix, metadataMaxPriority, amqp.QueueTypeClassic, queueName, amqp.QueueTypeQuorum, errTerminalSubscription)
+		}
+	}
+
 	var args amqp.Table
 	if r.metadata.EnableDeadLetter {
 		// declare dead letter exchange
@@ -427,8 +580,17 @@ func (r *rabbitMQ) prepareSubscription(channel rabbitMQChannelBroker, req pubsub
 		}
 		var q amqp.Queue
 		dlqArgs := r.metadata.formatQueueDeclareArgs(nil)
-		// dead letter queue use lazy mode, keeping as many messages as possible on disk to reduce RAM usage
-		dlqArgs[argQueueMode] = queueModeLazy
+		// the dead letter queue is quorum only when the component-level
+		// queueType is quorum: deployments that predate this field have a
+		// classic dead letter queue on the broker even when the subscription
+		// sets queueType, and typing it now would fail its redeclaration
+		if r.metadata.QueueType == amqp.QueueTypeQuorum && queueType == amqp.QueueTypeQuorum {
+			dlqArgs[amqp.QueueTypeArg] = amqp.QueueTypeQuorum
+		} else {
+			// dead letter queue use lazy mode, keeping as many messages as possible on disk to reduce RAM usage
+			// (x-queue-mode is a classic-queue-only argument)
+			dlqArgs[argQueueMode] = queueModeLazy
+		}
 		q, err = r.declareQueue(channel, dlqName, true, r.metadata.DeleteWhenUnused, dlqArgs)
 		if err != nil {
 			r.logger.Errorf("%s prepareSubscription for topic/queue '%s/%s' failed in queue declare: %v", logMessagePrefix, req.Topic, dlqName, err)
@@ -464,16 +626,7 @@ func (r *rabbitMQ) prepareSubscription(channel rabbitMQChannelBroker, req pubsub
 		args[argMaxPriority] = mp
 	}
 
-	// queue type is classic by default, but we allow user to create quorum queues if desired
-	if val := req.Metadata[reqMetadataQueueTypeKey]; val != "" {
-		if !queueTypeValid(val) {
-			return nil, fmt.Errorf("invalid queue type %s. Valid types are %s and %s", val, amqp.QueueTypeClassic, amqp.QueueTypeQuorum)
-		} else {
-			args[amqp.QueueTypeArg] = val
-		}
-	} else {
-		args[amqp.QueueTypeArg] = amqp.QueueTypeClassic
-	}
+	args[amqp.QueueTypeArg] = queueType
 
 	// Applying x-single-active-consumer if defined at subscription level
 	if val := req.Metadata[reqMetadataSingleActiveConsumerKey]; kitstrings.IsTruthy(val) {
@@ -817,7 +970,14 @@ func (r *rabbitMQ) handleMessage(ctx context.Context, d amqp.Delivery, topic str
 		if !r.metadata.AutoAck {
 			// if message is not auto acked we need to ack/nack
 			r.logger.Debugf("%s nacking message '%s' from topic '%s', requeue=%t", logMessagePrefix, d.MessageId, topic, r.metadata.RequeueInFailure)
-			if err = d.Nack(false, r.metadata.RequeueInFailure); err != nil {
+			if r.metadata.RequeueInFailure {
+				// basic.reject marks the delivery as failed, so RabbitMQ >= 4.3 counts it against a quorum queue's
+				// delivery-limit. basic.nack with requeue=true is an explicit return there and is never limited.
+				err = d.Reject(true)
+			} else {
+				err = d.Nack(false, false)
+			}
+			if err != nil {
 				r.logger.Errorf("%s error nacking message '%s' from topic '%s', %s", logMessagePrefix, d.MessageId, topic, err)
 			}
 		}

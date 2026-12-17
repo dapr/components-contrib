@@ -150,6 +150,8 @@ const (
 	CryptoType             ComponentType = "crypto"
 	NameResolutionType     ComponentType = "nameresolution"
 	ConversationType       ComponentType = "conversation"
+	SearchType             ComponentType = "search"
+	VectorType             ComponentType = "vector"
 	BinaryStoreType        ComponentType = "binarystore"
 	WorkflowType           ComponentType = "workflows"
 )
@@ -162,7 +164,8 @@ func (t ComponentType) IsValid() bool {
 		LockStoreType, ConfigurationStoreType,
 		MiddlewareType, CryptoType,
 		NameResolutionType,
-		ConversationType, BinaryStoreType, WorkflowType:
+		ConversationType, SearchType, VectorType,
+		BinaryStoreType, WorkflowType:
 		return true
 	default:
 		return false
@@ -204,7 +207,7 @@ type MetadataMap map[string]MetadataField
 // This is used to generate metadata documentation for components.
 func GetMetadataInfoFromStructType(t reflect.Type, metadataMap *MetadataMap, componentType ComponentType) error {
 	// Return if not struct or pointer to struct.
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {

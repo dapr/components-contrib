@@ -110,3 +110,28 @@ func TestReasoningSentBackKeepsHeaders(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "tenant-a", tenant)
 }
+
+// TestReasoningFieldReadFromResponse verifies the reasoning an Ollama server
+// returns in message.reasoning comes back on the result message when the
+// openai component is pointed at Ollama's OpenAI-compatible API.
+func TestReasoningFieldReadFromResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","model":"glm-5.3:cloud","choices":[{"index":0,"finish_reason":"stop",` +
+			`"message":{"role":"assistant","content":"391","reasoning":"17 * 23 = 391"}}]}`))
+	}))
+	defer server.Close()
+
+	o := NewOpenAI(logger.NewLogger("test")).(*OpenAI)
+	require.NoError(t, o.Init(t.Context(), conversation.Metadata{
+		Base: metadata.Base{Properties: map[string]string{"key": "test-key", "endpoint": server.URL, "model": "glm-5.3:cloud"}},
+	}))
+
+	resp, err := o.Converse(t.Context(), &conversation.Request{Message: &[]llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "What is 17 * 23?"}}},
+	}})
+	require.NoError(t, err)
+	require.Len(t, resp.Outputs, 1)
+	require.Len(t, resp.Outputs[0].Choices, 1)
+	assert.Equal(t, "17 * 23 = 391", resp.Outputs[0].Choices[0].Message.Reasoning)
+}

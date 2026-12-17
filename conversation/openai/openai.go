@@ -144,9 +144,10 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 		}
 	}
 	// Reasoning sent back on an assistant message goes out as reasoning_content,
-	// the field DeepSeek-style servers read. langchaingo's client does not send
-	// it, so this client replaces the one set above. It is only written when the
-	// caller sends reasoning back; OpenAI's own Chat Completions never returns any.
+	// the field DeepSeek-style servers and Ollama read, and the reasoning field
+	// Ollama returns is read too. langchaingo's client does neither, so this
+	// client replaces the one set above. OpenAI's own Chat Completions returns no
+	// reasoning, so a caller has none to send back there.
 	options = append(options, openai.WithHTTPClient(conversation.WithReasoningField(chatClient, conversation.ReasoningContentField)))
 
 	if md.UseResponsesAPI {

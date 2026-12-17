@@ -205,10 +205,21 @@ func TestReasoningFieldResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("streams, errors and reasoning_content clients are left alone", func(t *testing.T) {
+	t.Run("a reasoning_content client maps it too", func(t *testing.T) {
+		body := receiveThrough(t, ReasoningContentField, http.StatusOK, "application/json", ollamaReply)
+		var decoded struct {
+			Choices []struct {
+				Message map[string]any `json:"message"`
+			} `json:"choices"`
+		}
+		require.NoError(t, json.Unmarshal(body, &decoded))
+		require.Len(t, decoded.Choices, 1)
+		assert.Equal(t, "17 * 23 = 391", decoded.Choices[0].Message[ReasoningContentField])
+	})
+
+	t.Run("streams and errors are left alone", func(t *testing.T) {
 		stream := "data: " + ollamaReply + "\n\n"
 		assert.True(t, bytes.Equal([]byte(stream), receiveThrough(t, ReasoningField, http.StatusOK, "text/event-stream", stream)), "the body must be returned byte for byte")
 		assert.True(t, bytes.Equal([]byte(ollamaReply), receiveThrough(t, ReasoningField, http.StatusBadRequest, "application/json", ollamaReply)), "the body must be returned byte for byte")
-		assert.True(t, bytes.Equal([]byte(ollamaReply), receiveThrough(t, ReasoningContentField, http.StatusOK, "application/json", ollamaReply)), "the body must be returned byte for byte")
 	})
 }

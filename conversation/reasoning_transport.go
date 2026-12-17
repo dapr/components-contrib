@@ -32,7 +32,8 @@ const (
 	// ReasoningContentField is used by DeepSeek-style servers, and is the only
 	// one langchaingo's OpenAI client reads from a response.
 	ReasoningContentField = "reasoning_content"
-	// ReasoningField is used by Ollama's OpenAI-compatible API.
+	// ReasoningField is used by Ollama's OpenAI-compatible API, which returns
+	// reasoning in it and reads it back from it or from reasoning_content.
 	ReasoningField = "reasoning"
 )
 
@@ -53,13 +54,13 @@ func AssistantReasoningFromContext(ctx context.Context) []string {
 	return reasoning
 }
 
-// WithReasoningField returns a copy of client that carries reasoning in field
-// of the chat completion messages, for an OpenAI-compatible server that
-// accepts it there. langchaingo's OpenAI client has no field for either
-// direction, so the client handles it on the wire:
+// WithReasoningField returns a copy of client that carries reasoning on the
+// chat completion messages of an OpenAI-compatible server. langchaingo's OpenAI
+// client sends none and reads only reasoning_content, so the client handles it
+// on the wire:
 //   - On requests, it sets field on each assistant message from the reasoning
 //     in the request context (see ContextWithAssistantReasoning).
-//   - On responses, when field is not ReasoningContentField, it copies field to
+//   - On responses, it copies the reasoning field Ollama returns to
 //     reasoning_content, the field langchaingo reads, unless that is already set.
 //
 // Streamed responses are left as they are.
@@ -93,10 +94,10 @@ func (t *reasoningTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 
 	resp, err := t.base.RoundTrip(req)
-	if err != nil || t.field == ReasoningContentField {
-		return resp, err
+	if err != nil {
+		return nil, err
 	}
-	return t.mapResponseReasoning(resp)
+	return mapResponseReasoning(resp)
 }
 
 // withReasoning returns a copy of req whose body carries reasoning on its
@@ -169,10 +170,10 @@ func setAssistantReasoning(raw []byte, field string, reasoning []string) ([]byte
 	return updated, true
 }
 
-// mapResponseReasoning copies t.field to reasoning_content on the messages of
-// a successful JSON chat completion response. Any other response is returned
-// unchanged.
-func (t *reasoningTransport) mapResponseReasoning(resp *http.Response) (*http.Response, error) {
+// mapResponseReasoning copies the reasoning field to reasoning_content on the
+// messages of a successful JSON chat completion response. Any other response is
+// returned unchanged.
+func mapResponseReasoning(resp *http.Response) (*http.Response, error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || resp.Body == nil {
 		return resp, nil
 	}
@@ -187,7 +188,7 @@ func (t *reasoningTransport) mapResponseReasoning(resp *http.Response) (*http.Re
 	}
 
 	body := raw
-	if updated, ok := copyReasoningToReasoningContent(raw, t.field); ok {
+	if updated, ok := copyReasoningToReasoningContent(raw); ok {
 		body = updated
 	}
 
@@ -198,8 +199,8 @@ func (t *reasoningTransport) mapResponseReasoning(resp *http.Response) (*http.Re
 }
 
 // copyReasoningToReasoningContent reports false when the body is not a
-// response it understands or no message carries field.
-func copyReasoningToReasoningContent(raw []byte, field string) ([]byte, bool) {
+// response it understands or no message carries reasoning to copy.
+func copyReasoningToReasoningContent(raw []byte) ([]byte, bool) {
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, false
@@ -216,10 +217,10 @@ func copyReasoningToReasoningContent(raw []byte, field string) ([]byte, bool) {
 			continue
 		}
 		// Only a non-empty string is copied: langchaingo fails on anything else.
-		if nonEmptyJSONString(message[field]) == "" || nonEmptyJSONString(message[ReasoningContentField]) != "" {
+		if nonEmptyJSONString(message[ReasoningField]) == "" || nonEmptyJSONString(message[ReasoningContentField]) != "" {
 			continue
 		}
-		message[ReasoningContentField] = message[field]
+		message[ReasoningContentField] = message[ReasoningField]
 		encoded, err := json.Marshal(message)
 		if err != nil {
 			return nil, false

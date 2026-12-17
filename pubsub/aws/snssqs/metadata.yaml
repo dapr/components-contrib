@@ -85,6 +85,9 @@ metadata:
       for the pubsub deployment. This is not mandatory as Dapr creates a
       custom Message Group ID for each producer, thus ensuring ordering
       of messages per a Dapr producer.
+      The Message Group ID can also be set per message by passing
+      `messageGroupID` in the publish request metadata, which takes
+      precedence over this setting.
       See Message Group ID Property documentation.
     url:
       title: "Message Group ID Property documentation"

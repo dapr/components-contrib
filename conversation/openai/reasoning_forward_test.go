@@ -1,0 +1,112 @@
+/*
+Copyright 2026 The Dapr Authors
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package openai
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tmc/langchaingo/llms"
+
+	"github.com/dapr/components-contrib/conversation"
+	"github.com/dapr/components-contrib/metadata"
+	"github.com/dapr/kit/logger"
+)
+
+// TestReasoningSentBackOnTheWire verifies that reasoning sent back on an
+// assistant message reaches the chat completions body as reasoning_content,
+// the field DeepSeek-style servers read, and that a request without it is
+// unchanged.
+func TestReasoningSentBackOnTheWire(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		body = nil
+		assert.NoError(t, json.Unmarshal(raw, &body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"stop",` +
+			`"message":{"role":"assistant","content":"answer"}}]}`))
+	}))
+	defer server.Close()
+
+	o := NewOpenAI(logger.NewLogger("test")).(*OpenAI)
+	require.NoError(t, o.Init(t.Context(), conversation.Metadata{
+		Base: metadata.Base{Properties: map[string]string{"key": "test-key", "endpoint": server.URL, "model": "m"}},
+	}))
+
+	assistantMessage := func(t *testing.T) map[string]any {
+		t.Helper()
+		messages, ok := body["messages"].([]any)
+		require.True(t, ok)
+		require.Len(t, messages, 3)
+		assistant, ok := messages[1].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "assistant", assistant["role"])
+		return assistant
+	}
+	conversationWith := func(assistantParts ...llms.ContentPart) *conversation.Request {
+		return &conversation.Request{Message: &[]llms.MessageContent{
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q1"}}},
+			{Role: llms.ChatMessageTypeAI, Parts: assistantParts},
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q2"}}},
+		}}
+	}
+
+	_, err := o.Converse(t.Context(), conversationWith(conversation.ReasoningContent{Text: "thought"}, llms.TextContent{Text: "a1"}))
+	require.NoError(t, err)
+	assistant := assistantMessage(t)
+	assert.Equal(t, "thought", assistant[conversation.ReasoningContentField])
+	assert.NotContains(t, assistant, conversation.ReasoningField)
+
+	_, err = o.Converse(t.Context(), conversationWith(llms.TextContent{Text: "a1"}))
+	require.NoError(t, err)
+	assert.NotContains(t, assistantMessage(t), conversation.ReasoningContentField)
+}
+
+// TestReasoningSentBackKeepsHeaders verifies the client that sends the
+// reasoning back still sets the component's headers.
+func TestReasoningSentBackKeepsHeaders(t *testing.T) {
+	var tenant string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tenant = r.Header.Get("X-Tenant-ID")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"stop",` +
+			`"message":{"role":"assistant","content":"answer"}}]}`))
+	}))
+	defer server.Close()
+
+	o := NewOpenAI(logger.NewLogger("test")).(*OpenAI)
+	require.NoError(t, o.Init(t.Context(), conversation.Metadata{
+		Base: metadata.Base{Properties: map[string]string{
+			"key": "test-key", "endpoint": server.URL, "model": "m",
+			"headers": `{"X-Tenant-ID":"tenant-a"}`,
+		}},
+	}))
+
+	_, err := o.Converse(t.Context(), &conversation.Request{Message: &[]llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q1"}}},
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{conversation.ReasoningContent{Text: "thought"}, llms.TextContent{Text: "a1"}}},
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q2"}}},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, "tenant-a", tenant)
+}

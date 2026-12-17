@@ -191,3 +191,66 @@ func TestSplitReasoning(t *testing.T) {
 		assert.Nil(t, reasoning)
 	})
 }
+
+// TestConversePassesAssistantReasoningInContext verifies that the reasoning
+// sent back on assistant messages reaches the model call in the context, listed
+// by assistant message, for a client built with conversation.WithReasoningField
+// to write into the request.
+func TestConversePassesAssistantReasoningInContext(t *testing.T) {
+	text := func(s string) llms.ContentPart { return llms.TextContent{Text: s} }
+	reasoning := func(s string) llms.ContentPart { return conversation.ReasoningContent{Text: s} }
+
+	tests := []struct {
+		name     string
+		messages []llms.MessageContent
+		want     []string
+	}{
+		{
+			name: "no reasoning sets nothing",
+			messages: []llms.MessageContent{
+				{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{text("q1")}},
+				{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{text("a1")}},
+			},
+		},
+		{
+			name: "listed by assistant message, with gaps",
+			messages: []llms.MessageContent{
+				{Role: llms.ChatMessageTypeSystem, Parts: []llms.ContentPart{text("be brief")}},
+				{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{text("q1")}},
+				{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{text("a1")}},
+				{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{text("q2")}},
+				{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{reasoning("first"), reasoning("second"), text("a2")}},
+			},
+			want: []string{"", "first\nsecond"},
+		},
+		{
+			name: "reasoning on another role is dropped",
+			messages: []llms.MessageContent{
+				{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{reasoning("not mine"), text("q1")}},
+				{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{text("a1")}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			var sent []llms.MessageContent
+			llm := newLLMWithStub(func(ctx context.Context, messages []llms.MessageContent, _ ...llms.CallOption) (*llms.ContentResponse, error) {
+				got = conversation.AssistantReasoningFromContext(ctx)
+				sent = messages
+				return &llms.ContentResponse{Choices: []*llms.ContentChoice{{Content: "ok"}}}, nil
+			})
+
+			_, err := llm.Converse(t.Context(), &conversation.Request{Message: &tt.messages})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, got)
+			for _, message := range sent {
+				for _, part := range message.Parts {
+					assert.IsType(t, llms.TextContent{}, part, "reasoning parts must not reach langchaingo")
+				}
+			}
+		})
+	}
+}

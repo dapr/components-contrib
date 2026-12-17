@@ -134,16 +134,20 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 
 	var httpClient *http.Client
+	chatClient := conversation.WithHeaders(conversation.BuildHTTPClient(), headers)
 	if ts != nil {
 		httpClient = conversation.BuildBearerHTTPClient(ts)
-		options = append(options,
-			openai.WithToken(conversation.PlaceholderToken),
-			openai.WithHTTPClient(conversation.WithHeaders(httpClient, headers)),
-		)
+		chatClient = conversation.WithHeaders(httpClient, headers)
+		options = append(options, openai.WithToken(conversation.PlaceholderToken))
 		if strings.EqualFold(md.APIType, "azure") {
 			options = append(options, openai.WithAPIType(openai.APITypeAzureAD))
 		}
 	}
+	// Reasoning sent back on an assistant message goes out as reasoning_content,
+	// the field DeepSeek-style servers read. langchaingo's client does not send
+	// it, so this client replaces the one set above. It is only written when the
+	// caller sends reasoning back; OpenAI's own Chat Completions never returns any.
+	options = append(options, openai.WithHTTPClient(conversation.WithReasoningField(chatClient, conversation.ReasoningContentField)))
 
 	if md.UseResponsesAPI {
 		o.Model, err = newResponsesModel(model, md.Key, md.Endpoint, md.ReasoningSummary, httpClient, headers)

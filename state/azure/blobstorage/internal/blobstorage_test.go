@@ -115,13 +115,21 @@ func TestFirstWriteOnExistingBlob(t *testing.T) {
 		Options: state.SetStateOption{Concurrency: state.FirstWrite},
 	}
 
-	t.Run("existing blob is an etag mismatch", func(t *testing.T) {
-		// Azure answers an upload with If-None-Match: * on an existing blob with 409 BlobAlreadyExists.
-		err := newStore(t, http.StatusConflict, "BlobAlreadyExists").Set(t.Context(), req)
-		var etagErr *state.ETagError
-		require.ErrorAs(t, err, &etagErr)
-		assert.Equal(t, state.ETagMismatch, etagErr.Kind())
-	})
+	// Azure answers an upload with If-None-Match: * on an existing blob with 409 BlobAlreadyExists or 412 ConditionNotMet.
+	for name, tc := range map[string]struct {
+		status int
+		code   string
+	}{
+		"409 BlobAlreadyExists": {http.StatusConflict, "BlobAlreadyExists"},
+		"412 ConditionNotMet":   {http.StatusPreconditionFailed, "ConditionNotMet"},
+	} {
+		t.Run(name+" is an etag mismatch", func(t *testing.T) {
+			err := newStore(t, tc.status, tc.code).Set(t.Context(), req)
+			var etagErr *state.ETagError
+			require.ErrorAs(t, err, &etagErr)
+			assert.Equal(t, state.ETagMismatch, etagErr.Kind())
+		})
+	}
 
 	t.Run("other errors are not an etag error", func(t *testing.T) {
 		err := newStore(t, http.StatusForbidden, "AuthorizationFailure").Set(t.Context(), req)

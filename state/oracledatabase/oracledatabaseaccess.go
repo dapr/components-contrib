@@ -304,20 +304,18 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 	if !req.HasETag() {
 		// Sprintf is required for table name because sql.DB does not substitute parameters for table names.
 		// Other parameters use sql.DB parameter substitution.
-		var stmt string
+		// With concurrency as first-write, an existing row is updated only if it's expired,
+		// because expired rows are hidden from reads but not deleted.
+		var matchedWhere string
 		if req.Options.Concurrency == state.FirstWrite {
-			stmt = `INSERT INTO ` + o.metadata.TableName + `
-				(key, value, binary_yn, etag, expiration_time)
-			VALUES
-				(:key, :value, :binary_yn, :etag, ` + ttlStatement + `) `
-		} else {
-			// As per Discord Thread https://discord.com/channels/778680217417809931/901141713089863710/938520959562952735 expiration time is reset in case of an update.
-			stmt = `MERGE INTO ` + o.metadata.TableName + ` t
-				USING (SELECT :key key, :value value, :binary_yn binary_yn, :etag etag FROM dual) new_state_to_store
-				ON (t.key = new_state_to_store.key)
-				WHEN MATCHED THEN UPDATE SET value = new_state_to_store.value, binary_yn = new_state_to_store.binary_yn, update_time = systimestamp, etag = new_state_to_store.etag, t.expiration_time = ` + ttlStatement + `
-				WHEN NOT MATCHED THEN INSERT (t.key, t.value, t.binary_yn, t.etag, t.expiration_time) VALUES (new_state_to_store.key, new_state_to_store.value, new_state_to_store.binary_yn, new_state_to_store.etag, ` + ttlStatement + ` ) `
+			matchedWhere = ` WHERE t.expiration_time IS NOT NULL AND t.expiration_time <= systimestamp`
 		}
+		// As per Discord Thread https://discord.com/channels/778680217417809931/901141713089863710/938520959562952735 expiration time is reset in case of an update.
+		stmt := `MERGE INTO ` + o.metadata.TableName + ` t
+			USING (SELECT :key key, :value value, :binary_yn binary_yn, :etag etag FROM dual) new_state_to_store
+			ON (t.key = new_state_to_store.key)
+			WHEN MATCHED THEN UPDATE SET value = new_state_to_store.value, binary_yn = new_state_to_store.binary_yn, update_time = systimestamp, etag = new_state_to_store.etag, t.expiration_time = ` + ttlStatement + matchedWhere + `
+			WHEN NOT MATCHED THEN INSERT (t.key, t.value, t.binary_yn, t.etag, t.expiration_time) VALUES (new_state_to_store.key, new_state_to_store.value, new_state_to_store.binary_yn, new_state_to_store.etag, ` + ttlStatement + ` ) `
 		result, err = db.ExecContext(ctx, stmt, req.Key, value, binaryYN, etag)
 		if req.Options.Concurrency == state.FirstWrite && isFirstWriteConflict(err) {
 			return state.NewETagError(state.ETagMismatch, err)
@@ -352,7 +350,7 @@ func (o *oracleDatabaseAccess) doSet(ctx context.Context, db querier, req *state
 }
 
 // isFirstWriteConflict reports whether err is ORA-00001 (unique constraint violated),
-// which the first-write INSERT returns when the key already exists.
+// which the first-write MERGE returns when another writer inserts the key concurrently.
 func isFirstWriteConflict(err error) bool {
 	var oErr *network.OracleError
 	return errors.As(err, &oErr) && oErr.ErrCode == 1

@@ -85,12 +85,49 @@ func TestETagSkipsExpiredRows(t *testing.T) {
 }
 
 func TestFirstWriteOnExistingKey(t *testing.T) {
-	const insertSQL = `INSERT INTO state`
+	const mergeSQL = `MERGE INTO state t .* WHEN MATCHED THEN UPDATE SET .* WHERE t.expiration_time IS NOT NULL AND t.expiration_time <= systimestamp\s+WHEN NOT MATCHED THEN INSERT`
 	req := &state.SetRequest{Key: "a", Value: "a", Options: state.SetStateOption{Concurrency: state.FirstWrite}}
 
-	t.Run("unique constraint violation is an etag mismatch", func(t *testing.T) {
+	t.Run("live row is an etag mismatch", func(t *testing.T) {
 		s, mock := newMockStore(t)
-		mock.ExpectExec(insertSQL).WillReturnError(&network.OracleError{ErrCode: 1, ErrMsg: "ORA-00001: unique constraint violated"})
+		mock.ExpectExec(mergeSQL).WillReturnResult(sqlmock.NewResult(0, 0))
+
+		err := s.Set(t.Context(), req)
+		requireETagMismatch(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("missing or expired row is written", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		mock.ExpectExec(mergeSQL).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, s.Set(t.Context(), req))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ttl is set before the expired-row condition", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		mock.ExpectExec(`t.expiration_time = systimestamp \+ numtodsinterval\(60, 'SECOND'\) WHERE t.expiration_time IS NOT NULL AND t.expiration_time <= systimestamp\s+WHEN NOT MATCHED`).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		ttlReq := &state.SetRequest{Key: "a", Value: "a", Metadata: map[string]string{"ttlInSeconds": "60"}, Options: state.SetStateOption{Concurrency: state.FirstWrite}}
+		require.NoError(t, s.Set(t.Context(), ttlReq))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("last-write updates a live row", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		// No expired-row condition between the UPDATE SET and WHEN NOT MATCHED.
+		mock.ExpectExec(`WHEN MATCHED THEN UPDATE SET .* t.expiration_time = NULL\s+WHEN NOT MATCHED THEN INSERT`).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		require.NoError(t, s.Set(t.Context(), &state.SetRequest{Key: "a", Value: "a"}))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("concurrent insert (unique constraint violation) is an etag mismatch", func(t *testing.T) {
+		s, mock := newMockStore(t)
+		mock.ExpectExec(mergeSQL).WillReturnError(&network.OracleError{ErrCode: 1, ErrMsg: "ORA-00001: unique constraint violated"})
 
 		err := s.Set(t.Context(), req)
 		requireETagMismatch(t, err)
@@ -100,7 +137,7 @@ func TestFirstWriteOnExistingKey(t *testing.T) {
 	t.Run("other errors are returned unchanged", func(t *testing.T) {
 		s, mock := newMockStore(t)
 		oErr := &network.OracleError{ErrCode: 942, ErrMsg: "ORA-00942: table or view does not exist"}
-		mock.ExpectExec(insertSQL).WillReturnError(oErr)
+		mock.ExpectExec(mergeSQL).WillReturnError(oErr)
 
 		err := s.Set(t.Context(), req)
 		require.ErrorIs(t, err, oErr)

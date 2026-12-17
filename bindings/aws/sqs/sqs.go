@@ -108,7 +108,7 @@ func (a *AWSSQS) Read(ctx context.Context, handler bindings.Handler) error {
 		return errors.New("binding is closed")
 	}
 	a.wg.Add(1)
-	go func() {
+	go func() { //nolint:gosec // G118: a handled message is deleted with context.Background, so a cancelled read context does not leave it in the queue.
 		defer a.wg.Done()
 		for {
 			if ctx.Err() != nil || a.closed.Load() {
@@ -121,7 +121,7 @@ func (a *AWSSQS) Read(ctx context.Context, handler bindings.Handler) error {
 			}
 			result, err := a.sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 				QueueUrl:              url,
-				AttributeNames:        []sqsTypes.QueueAttributeName{"SentTimestamp"}, // Use string literal for attribute name
+				AttributeNames:        []sqsTypes.QueueAttributeName{"SentTimestamp"}, //nolint:staticcheck // SA1019: AttributeNames is deprecated in favor of MessageSystemAttributeNames. Kept to avoid a behavior change in a lint update.
 				MaxNumberOfMessages:   1,
 				MessageAttributeNames: []string{"All"},
 				WaitTimeSeconds:       20,

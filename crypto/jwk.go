@@ -14,7 +14,9 @@ limitations under the License.
 package crypto
 
 import (
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	gocrypto "crypto"
+
+	"github.com/lestrrat-go/jwx/v3/jwk"
 )
 
 // JWK is the key type that SubtleCrypto takes and returns.
@@ -31,11 +33,31 @@ func ParseJWK(data []byte) (JWK, error) {
 // ImportJWK creates a key from a raw key: a []byte for a symmetric key, or a
 // public or private key from the Go crypto packages.
 func ImportJWK(raw any) (JWK, error) {
-	return jwk.FromRaw(raw)
+	return jwk.Import(raw)
 }
 
-// ExportJWK stores the raw form of key in dst, which is a pointer to a value
-// of the raw key's type (for example *[]byte for a symmetric key).
+// ExportJWK stores the raw form of key in dst. dst is a pointer to the
+// concrete raw type (for example *[]byte, *rsa.PublicKey or
+// *ecdsa.PrivateKey), *any, *crypto.PublicKey or *crypto.PrivateKey.
 func ExportJWK(key JWK, dst any) error {
-	return key.Raw(dst)
+	// jwx v3 refuses *crypto.PublicKey and *crypto.PrivateKey for RSA and
+	// symmetric keys, which jwx v2 accepted.
+	switch d := dst.(type) {
+	case *gocrypto.PublicKey:
+		var raw any
+		if err := jwk.Export(key, &raw); err != nil {
+			return err
+		}
+		*d = raw
+		return nil
+	case *gocrypto.PrivateKey:
+		var raw any
+		if err := jwk.Export(key, &raw); err != nil {
+			return err
+		}
+		*d = raw
+		return nil
+	default:
+		return jwk.Export(key, dst)
+	}
 }

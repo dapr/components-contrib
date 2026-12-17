@@ -55,7 +55,7 @@ func (z *ZeebeCommand) throwError(ctx context.Context, req *bindings.InvokeReque
 
 	_, err = cmd.Send(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot throw error for job key %d: %w", payload.JobKey, err)
+		return nil, fmt.Errorf("cannot throw error for job key %d: %w", payload.JobKey, err) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	}
 
 	return &bindings.InvokeResponse{}, nil

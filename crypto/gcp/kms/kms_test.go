@@ -29,8 +29,8 @@ import (
 
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/googleapis/gax-go/v2"
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -200,8 +200,10 @@ func TestGetKey(t *testing.T) {
 
 	pubKey, err := k.GetKey(t.Context(), "mykey/1")
 	require.NoError(t, err)
-	assert.Equal(t, jwa.EC, pubKey.KeyType())
-	assert.Equal(t, internals.Algorithm_ES256, pubKey.Algorithm().String())
+	assert.Equal(t, jwa.EC(), pubKey.KeyType())
+	algorithm, ok := pubKey.Algorithm()
+	require.True(t, ok)
+	assert.Equal(t, internals.Algorithm_ES256, algorithm.String())
 
 	// Keys pinned to a version are immutable, so they are only fetched once
 	_, err = k.GetKey(t.Context(), "mykey/1")
@@ -336,7 +338,7 @@ func TestWrapUnwrapKey(t *testing.T) {
 	k := newTestComponent(client)
 
 	rawKey := []byte("0123456789abcdef0123456789abcdef")
-	symmetricKey, err := jwk.FromRaw(rawKey)
+	symmetricKey, err := jwk.Import(rawKey)
 	require.NoError(t, err)
 
 	wrapped, tag, err := k.WrapKey(t.Context(), symmetricKey, AlgorithmSymmetric, "mykey", nil, nil)
@@ -347,13 +349,13 @@ func TestWrapUnwrapKey(t *testing.T) {
 	unwrapped, err := k.UnwrapKey(t.Context(), wrapped, AlgorithmSymmetric, "mykey", nil, nil, nil)
 	require.NoError(t, err)
 	unwrappedRaw := []byte{}
-	require.NoError(t, unwrapped.Raw(&unwrappedRaw))
+	require.NoError(t, jwk.Export(unwrapped, &unwrappedRaw))
 	assert.Equal(t, rawKey, unwrappedRaw)
 
 	// Asymmetric keys cannot be reconstructed unambiguously after unwrapping
 	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	asymmetricKey, err := jwk.FromRaw(privKey)
+	asymmetricKey, err := jwk.Import(privKey)
 	require.NoError(t, err)
 	_, _, err = k.WrapKey(t.Context(), asymmetricKey, AlgorithmSymmetric, "mykey", nil, nil)
 	require.Error(t, err)

@@ -23,8 +23,8 @@ import (
 	kms "cloud.google.com/go/kms/apiv1"
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/googleapis/gax-go/v2"
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"google.golang.org/api/option"
 
 	contribCrypto "github.com/dapr/components-contrib/crypto"
@@ -297,7 +297,7 @@ func (k *kmsCrypto) Decrypt(parentCtx context.Context, ciphertext []byte, algori
 func (k *kmsCrypto) WrapKey(ctx context.Context, plaintextKey jwk.Key, algorithm string, key string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
 	// Like the other vault-backed components, only symmetric keys can be wrapped, so the unwrapped
 	// key can be reconstructed without guessing how it was serialized
-	if plaintextKey.KeyType() != jwa.OctetSeq {
+	if plaintextKey.KeyType() != jwa.OctetSeq() {
 		return nil, nil, errors.New("cannot wrap asymmetric keys")
 	}
 	plaintext, err := internals.SerializeKey(plaintextKey)
@@ -315,7 +315,7 @@ func (k *kmsCrypto) UnwrapKey(ctx context.Context, wrappedKey []byte, algorithm 
 		return nil, err
 	}
 
-	plaintextKey, err = jwk.FromRaw(plaintext)
+	plaintextKey, err = jwk.Import(plaintext)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JWK from raw key: %w", err)
 	}

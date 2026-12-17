@@ -22,7 +22,7 @@ import (
 
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	internals "github.com/dapr/kit/crypto"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,7 +36,7 @@ func TestKMSRegressionPinnedEncryptionVersion(t *testing.T) {
 				_, _, err := k.Encrypt(t.Context(), []byte("hello"), AlgorithmSymmetric, "mykey/3", nil, nil)
 				require.NoError(t, err)
 			} else {
-				key, err := jwk.FromRaw(make([]byte, 32))
+				key, err := jwk.Import(make([]byte, 32))
 				require.NoError(t, err)
 				_, _, err = k.WrapKey(t.Context(), key, AlgorithmSymmetric, "mykey/3", nil, nil)
 				require.NoError(t, err)
@@ -53,7 +53,7 @@ func TestKMSRegressionRejectsNonceBeforeRPC(t *testing.T) {
 			t.Run(algorithm+"/"+operation, func(t *testing.T) {
 				client := &fakeClient{}
 				k := newTestComponent(client)
-				rawKey, err := jwk.FromRaw(make([]byte, 32))
+				rawKey, err := jwk.Import(make([]byte, 32))
 				require.NoError(t, err)
 				switch operation {
 				case "encrypt":
@@ -88,7 +88,7 @@ func TestKMSRegressionRejectsIncompatibleKeyAlgorithm(t *testing.T) {
 				client.publicKeyAlgorithm = kmspb.CryptoKeyVersion_RSA_SIGN_PSS_2048_SHA256
 			}
 			k := newTestComponent(client)
-			rawKey, keyErr := jwk.FromRaw(make([]byte, 32))
+			rawKey, keyErr := jwk.Import(make([]byte, 32))
 			require.NoError(t, keyErr)
 			var opErr error
 			switch operation {

@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	mssql "github.com/microsoft/go-mssqldb"
 
 	commonsql "github.com/dapr/components-contrib/common/component/sql"
 	sqltransactions "github.com/dapr/components-contrib/common/component/sql/transactions"
@@ -72,6 +75,7 @@ func New(logger logger.Logger) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:          logger,
 		migratorFactory: newMigration,
@@ -214,6 +218,23 @@ func (s *SQLServer) execMultiOperation(ctx context.Context, op state.Transaction
 	default:
 		return fmt.Errorf("unsupported operation: %s", op.Operation())
 	}
+}
+
+func (s *SQLServer) tableFullName() string {
+	return fmt.Sprintf("[%s].[%s]", s.metadata.SchemaName, s.metadata.TableName)
+}
+
+const expireDateValue = "CASE WHEN @TTL IS NULL THEN NULL ELSE DATEADD(SECOND, CAST(@TTL AS INT), GETDATE()) END"
+
+// A concurrent first-write can insert the key between the NOT EXISTS check and the INSERT.
+func isFirstWriteConflict(err error) bool {
+	var mErr mssql.Error
+	if !errors.As(err, &mErr) {
+		return false
+	}
+	return slices.ContainsFunc(append([]mssql.Error{mErr}, mErr.All...), func(e mssql.Error) bool {
+		return e.Number == 2627 || e.Number == 2601
+	})
 }
 
 // Delete removes an entity from the store.
@@ -563,7 +584,7 @@ type dbExecutor interface {
 func (s *SQLServer) executeSet(ctx context.Context, db dbExecutor, req *state.SetRequest) error {
 	bytes, isBinary := req.Value.([]byte)
 	namedData := sql.Named("Data", nil)
-	namedBinaryData := sql.Named("BinaryData", nil)
+	namedBinaryData := sql.Named("BinaryData", []byte(nil))
 	if !isBinary {
 		bt, err := json.Marshal(req.Value)
 		if err != nil {
@@ -588,26 +609,44 @@ func (s *SQLServer) executeSet(ctx context.Context, db dbExecutor, req *state.Se
 		return fmt.Errorf("error parsing TTL: %w", ttlerr)
 	}
 
+	key := sql.Named(keyColumnName, req.Key)
+	namedIsBinary := sql.Named("isBinary", isBinary)
+	// -1 means no expiry.
+	if ttl != nil && *ttl == -1 {
+		ttl = nil
+	}
+	ttlParam := sql.Named("TTL", ttl)
+
 	var res sql.Result
 	var err error
-	if req.Options.Concurrency == state.FirstWrite {
+	switch {
+	case req.HasETag():
+		res, err = db.ExecContext(ctx, `UPDATE `+s.tableFullName()+`
+			SET [Data]=@Data, [isBinary]=@isBinary, [BinaryData]=@BinaryData, [UpdateDate]=GETDATE(), [ExpireDate]=`+expireDateValue+`
+			WHERE [Key]=@Key AND [RowVersion]=@RowVersion
+				AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())`,
+			key, namedData, namedBinaryData, namedIsBinary, etag, ttlParam)
+	case req.Options.Concurrency == state.FirstWrite:
+		// NOCOUNT keeps the expired row's delete out of RowsAffected.
+		res, err = db.ExecContext(ctx, `SET NOCOUNT ON
+			DELETE FROM `+s.tableFullName()+` WHERE [Key]=@Key AND [ExpireDate] <= GETDATE()
+			SET NOCOUNT OFF
+			INSERT INTO `+s.tableFullName()+` ([Key], [Data], [BinaryData], [isBinary], [ExpireDate])
+			SELECT @Key, @Data, @BinaryData, @isBinary, `+expireDateValue+`
+			WHERE NOT EXISTS (SELECT 1 FROM `+s.tableFullName()+` WHERE [Key]=@Key)`,
+			key, namedData, namedBinaryData, namedIsBinary, ttlParam)
+		if isFirstWriteConflict(err) {
+			return state.NewETagError(state.ETagMismatch, err)
+		}
+	default:
 		res, err = db.ExecContext(ctx, s.upsertCommand,
-			sql.Named(keyColumnName, req.Key),
+			key,
 			namedData,
 			etag,
 			namedBinaryData,
-			sql.Named("isBinary", isBinary),
-			sql.Named("FirstWrite", 1),
-			sql.Named("TTL", ttl))
-	} else {
-		res, err = db.ExecContext(ctx, s.upsertCommand,
-			sql.Named(keyColumnName, req.Key),
-			namedData,
-			etag,
-			namedBinaryData,
-			sql.Named("isBinary", isBinary),
+			namedIsBinary,
 			sql.Named("FirstWrite", 0),
-			sql.Named("TTL", ttl))
+			ttlParam)
 	}
 
 	if err != nil {
@@ -620,7 +659,7 @@ func (s *SQLServer) executeSet(ctx context.Context, db dbExecutor, req *state.Se
 	}
 
 	if rows != 1 {
-		if req.HasETag() {
+		if req.HasETag() || req.Options.Concurrency == state.FirstWrite {
 			return state.NewETagError(state.ETagMismatch, err)
 		}
 		return errors.New("no item was updated")
@@ -660,4 +699,62 @@ func (s *SQLServer) CleanupExpired() error {
 		return s.gc.CleanupExpired()
 	}
 	return nil
+}
+
+func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
+
+	args := []any{sql.Named("pat", req.Pattern)}
+
+	var pageSize uint32
+	top := ""
+	if req.PageSize != nil && *req.PageSize > 0 {
+		pageSize = *req.PageSize
+		// Fetch one extra row to know whether there is a next page.
+		top = `TOP (@take) `
+		args = append(args, sql.Named("take", int64(pageSize)+1))
+	}
+
+	seek := ""
+	if req.ContinuationToken != nil && *req.ContinuationToken != "" {
+		seek = ` AND [Key] > @token`
+		args = append(args, sql.Named("token", *req.ContinuationToken))
+	}
+
+	// Only the table name and fixed fragments are interpolated; values are bound parameters.
+	//nolint:gosec
+	query := fmt.Sprintf(
+		`SELECT %sCAST([Key] AS NVARCHAR(MAX)) FROM %s WHERE [Key] LIKE @pat ESCAPE '\' AND ([ExpireDate] IS NULL OR [ExpireDate] > GETDATE())%s ORDER BY [Key] ASC`,
+		top, s.tableFullName(), seek)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	keys := make([]string, 0, 256)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	resp := &state.KeysLikeResponse{}
+	//nolint:gosec
+	if pageSize > 0 && uint32(len(keys)) > pageSize {
+		keys = keys[:pageSize]
+		// The next page seeks with [Key] > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
+	}
+	resp.Keys = keys
+	return resp, nil
 }

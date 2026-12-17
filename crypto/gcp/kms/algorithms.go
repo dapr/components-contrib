@@ -18,7 +18,7 @@ import (
 	"fmt"
 
 	"cloud.google.com/go/kms/apiv1/kmspb"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	internals "github.com/dapr/kit/crypto"
 )
@@ -52,7 +52,11 @@ func cloudKMSAlgorithm(algorithm kmspb.CryptoKeyVersion_CryptoKeyVersionAlgorith
 }
 
 func validatePublicKeyAlgorithm(key jwk.Key, requested string) error {
-	actual := key.Algorithm().String()
+	algorithm, ok := key.Algorithm()
+	if !ok {
+		return fmt.Errorf("Cloud KMS public key has no algorithm")
+	}
+	actual := algorithm.String()
 	if actual != requested {
 		return fmt.Errorf("algorithm %s is incompatible with Cloud KMS key algorithm %s", requested, actual)
 	}

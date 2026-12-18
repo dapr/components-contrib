@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"errors"
 	"testing"
 
 	"cloud.google.com/go/kms/apiv1/kmspb"
@@ -48,30 +49,29 @@ func TestKMSRegressionPinnedEncryptionVersion(t *testing.T) {
 }
 
 func TestKMSRegressionRejectsNonceBeforeRPC(t *testing.T) {
-	for _, algorithm := range []string{AlgorithmSymmetric, internals.Algorithm_RSA_OAEP_256} {
-		for _, operation := range []string{"encrypt", "decrypt", "wrap", "unwrap"} {
-			t.Run(algorithm+"/"+operation, func(t *testing.T) {
-				client := &fakeClient{}
-				k := newTestComponent(client)
-				rawKey, err := jwk.Import(make([]byte, 32))
-				require.NoError(t, err)
-				switch operation {
-				case "encrypt":
-					_, _, err = k.Encrypt(t.Context(), []byte("hello"), algorithm, "mykey/1", []byte{1}, nil)
-				case "decrypt":
-					_, err = k.Decrypt(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", []byte{1}, nil, nil)
-				case "wrap":
-					_, _, err = k.WrapKey(t.Context(), rawKey, algorithm, "mykey/1", []byte{1}, nil)
-				case "unwrap":
-					_, err = k.UnwrapKey(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", []byte{1}, nil, nil)
-				}
-				require.ErrorContains(t, err, "nonce is not supported")
-				assert.Nil(t, client.encryptRequest)
-				assert.Nil(t, client.decryptRequest)
-				assert.Nil(t, client.asymDecryptReq)
-				assert.Zero(t, client.publicKeyCalls)
-			})
-		}
+	const algorithm = AlgorithmSymmetric
+	for _, operation := range []string{"encrypt", "decrypt", "wrap", "unwrap"} {
+		t.Run(algorithm+"/"+operation, func(t *testing.T) {
+			client := &fakeClient{}
+			k := newTestComponent(client)
+			rawKey, err := jwk.Import(make([]byte, 32))
+			require.NoError(t, err)
+			switch operation {
+			case "encrypt":
+				_, _, err = k.Encrypt(t.Context(), []byte("hello"), algorithm, "mykey/1", []byte{1}, nil)
+			case "decrypt":
+				_, err = k.Decrypt(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", []byte{1}, nil, nil)
+			case "wrap":
+				_, _, err = k.WrapKey(t.Context(), rawKey, algorithm, "mykey/1", []byte{1}, nil)
+			case "unwrap":
+				_, err = k.UnwrapKey(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", []byte{1}, nil, nil)
+			}
+			require.ErrorContains(t, err, "nonce is not supported")
+			assert.Nil(t, client.encryptRequest)
+			assert.Nil(t, client.decryptRequest)
+			assert.Nil(t, client.asymDecryptReq)
+			assert.Zero(t, client.publicKeyCalls)
+		})
 	}
 }
 
@@ -113,17 +113,16 @@ func TestKMSRegressionRejectsIncompatibleKeyAlgorithm(t *testing.T) {
 }
 
 func TestKMSRegressionRejectsSeparateTags(t *testing.T) {
-	for _, algorithm := range []string{AlgorithmSymmetric, internals.Algorithm_RSA_OAEP_256} {
-		t.Run(algorithm, func(t *testing.T) {
-			client := &fakeClient{}
-			k := newTestComponent(client)
-			_, err := k.Decrypt(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", nil, []byte{1}, nil)
-			require.ErrorContains(t, err, "separate authentication tags are not supported")
-			assert.Nil(t, client.decryptRequest)
-			assert.Nil(t, client.asymDecryptReq)
-			assert.Zero(t, client.publicKeyCalls)
-		})
-	}
+	const algorithm = AlgorithmSymmetric
+	t.Run(algorithm, func(t *testing.T) {
+		client := &fakeClient{}
+		k := newTestComponent(client)
+		_, err := k.Decrypt(t.Context(), []byte("enc:hello"), algorithm, "mykey/1", nil, []byte{1}, nil)
+		require.ErrorContains(t, err, "separate authentication tags are not supported")
+		assert.Nil(t, client.decryptRequest)
+		assert.Nil(t, client.asymDecryptReq)
+		assert.Zero(t, client.publicKeyCalls)
+	})
 }
 
 func TestKMSRegressionRejectsUnknownAlgorithm(t *testing.T) {
@@ -155,4 +154,58 @@ func TestKMSRegressionRejectsWrongKeyPurpose(t *testing.T) {
 		require.ErrorContains(t, opErr, "incompatible")
 		assert.False(t, valid)
 	})
+}
+
+func TestKMSAsymmetricWritesRefreshKeyVersion(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	client := &fakeClient{publicKeyPEM: publicKeyPEM(t, privateKey.Public()), publicKeyAlgorithm: kmspb.CryptoKeyVersion_RSA_DECRYPT_OAEP_2048_SHA256}
+	k := newTestComponent(client)
+	const algorithm = internals.Algorithm_RSA_OAEP_256
+	const version = "mykey/1"
+	message := []byte("hello")
+	nonce := []byte{1}
+	key, err := jwk.Import(make([]byte, 32))
+	require.NoError(t, err)
+
+	_, err = k.GetKey(t.Context(), version)
+	require.NoError(t, err)
+	ciphertext, tag, err := k.Encrypt(t.Context(), message, algorithm, version, nonce, nil)
+	require.NoError(t, err)
+	assert.Nil(t, tag)
+	plaintext, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, privateKey, ciphertext, nil)
+	require.NoError(t, err)
+	assert.Equal(t, message, plaintext)
+	_, err = k.Decrypt(t.Context(), ciphertext, algorithm, version, nonce, []byte{2}, nil)
+	require.NoError(t, err)
+	wrapped, _, err := k.WrapKey(t.Context(), key, algorithm, version, nonce, nil)
+	require.NoError(t, err)
+	_, err = k.UnwrapKey(t.Context(), wrapped, algorithm, version, nonce, []byte{2}, nil)
+	require.NoError(t, err)
+
+	client.err = errors.New("key version is disabled")
+	ciphertext, _, err = k.Encrypt(t.Context(), message, algorithm, version, nil, nil)
+	require.ErrorIs(t, err, client.err)
+	assert.Nil(t, ciphertext)
+	wrapped, _, err = k.WrapKey(t.Context(), key, algorithm, version, nil, nil)
+	require.ErrorIs(t, err, client.err)
+	assert.Nil(t, wrapped)
+}
+
+func TestKMSGetKeyReturnsAnIndependentPublicKey(t *testing.T) {
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	client := &fakeClient{publicKeyPEM: publicKeyPEM(t, privateKey.Public()), publicKeyAlgorithm: kmspb.CryptoKeyVersion_RSA_SIGN_PKCS1_2048_SHA256}
+	k := newTestComponent(client)
+	pk, err := k.GetKey(t.Context(), "mykey/1")
+	require.NoError(t, err)
+	require.NoError(t, pk.Remove(jwk.AlgorithmKey))
+
+	digest := sha256.Sum256([]byte("hello"))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, privateKey, crypto.SHA256, digest[:])
+	require.NoError(t, err)
+	valid, err := k.Verify(t.Context(), digest[:], signature, internals.Algorithm_RS256, "mykey/1")
+	require.NoError(t, err)
+	assert.True(t, valid)
+	assert.Equal(t, 1, client.publicKeyCalls)
 }

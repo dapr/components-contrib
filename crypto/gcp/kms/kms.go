@@ -120,9 +120,22 @@ func (k *kmsCrypto) Features() []contribCrypto.Feature {
 // GetKey returns the public part of a key stored in Cloud KMS.
 // This method returns an error if the key is symmetric.
 // The key argument must be in the format "name/version".
-func (k *kmsCrypto) GetKey(parentCtx context.Context, key string) (pubKey jwk.Key, err error) {
+func (k *kmsCrypto) GetKey(parentCtx context.Context, key string) (jwk.Key, error) {
+	pk, err := k.getKey(parentCtx, key)
+	if err != nil {
+		return nil, err
+	}
+	// Return independent key material and metadata to callers of GetKey.
+	data, err := json.Marshal(pk)
+	if err != nil {
+		return nil, fmt.Errorf("failed to copy the Cloud KMS public key: %w", err)
+	}
+	return jwk.ParseKey(data)
+}
+
+func (k *kmsCrypto) getKey(parentCtx context.Context, key string) (jwk.Key, error) {
 	kid := newKeyID(key)
-	if err = kid.validate(true); err != nil {
+	if err := kid.validate(true); err != nil {
 		return nil, err
 	}
 
@@ -181,11 +194,11 @@ func (k *kmsCrypto) getKeyCacheFn(ctx context.Context, key string) func(resolve 
 // Symmetric keys are used through Cloud KMS, while data encrypted with an asymmetric key is
 // encrypted locally with the public key, because Cloud KMS only offers asymmetric decryption.
 func (k *kmsCrypto) Encrypt(parentCtx context.Context, plaintext []byte, algorithm string, key string, nonce []byte, associatedData []byte) (ciphertext []byte, tag []byte, err error) {
-	if len(nonce) > 0 {
-		return nil, nil, errors.New("nonce is not supported by Cloud KMS crypto operations")
-	}
 	switch algorithm {
 	case AlgorithmSymmetric:
+		if len(nonce) > 0 {
+			return nil, nil, errors.New("nonce is not supported by Cloud KMS crypto operations")
+		}
 		kid := newKeyID(key)
 		if err = kid.validate(false); err != nil {
 			return nil, nil, err
@@ -216,7 +229,9 @@ func (k *kmsCrypto) Encrypt(parentCtx context.Context, plaintext []byte, algorit
 			return nil, nil, errors.New("associated data is not supported with asymmetric keys")
 		}
 
-		pk, pkErr := k.GetKey(parentCtx, key)
+		// Cloud KMS only returns public keys for enabled versions. Fetch the key for
+		// each write so a cached key cannot outlive the version used to decrypt it.
+		pk, pkErr := k.getPublicKey(parentCtx, newKeyID(key))
 		if pkErr != nil {
 			return nil, nil, fmt.Errorf("failed to retrieve public key: %w", pkErr)
 		}
@@ -238,16 +253,16 @@ func (k *kmsCrypto) Encrypt(parentCtx context.Context, plaintext []byte, algorit
 
 // Decrypt a small message and returns the plaintext.
 func (k *kmsCrypto) Decrypt(parentCtx context.Context, ciphertext []byte, algorithm string, key string, nonce []byte, tag []byte, associatedData []byte) (plaintext []byte, err error) {
-	if len(nonce) > 0 {
-		return nil, errors.New("nonce is not supported by Cloud KMS crypto operations")
-	}
-	if len(tag) > 0 {
-		return nil, errors.New("separate authentication tags are not supported: Cloud KMS includes tags in ciphertext")
-	}
 	kid := newKeyID(key)
 
 	switch algorithm {
 	case AlgorithmSymmetric:
+		if len(nonce) > 0 {
+			return nil, errors.New("nonce is not supported by Cloud KMS crypto operations")
+		}
+		if len(tag) > 0 {
+			return nil, errors.New("separate authentication tags are not supported: Cloud KMS includes tags in ciphertext")
+		}
 		if err = kid.validate(false); err != nil {
 			return nil, err
 		}
@@ -396,7 +411,7 @@ func signRequestDigest(digest []byte, algorithm string) (*kmspb.AsymmetricSignRe
 // with the public key.
 // The key argument must be in the format "name/version".
 func (k *kmsCrypto) Verify(parentCtx context.Context, digest []byte, signature []byte, algorithm string, key string) (valid bool, err error) {
-	pk, err := k.GetKey(parentCtx, key)
+	pk, err := k.getKey(parentCtx, key)
 	if err != nil {
 		return false, fmt.Errorf("failed to retrieve public key: %w", err)
 	}

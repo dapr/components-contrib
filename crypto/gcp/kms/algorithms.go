@@ -64,7 +64,7 @@ func validatePublicKeyAlgorithm(key jwk.Key, requested string) error {
 }
 
 func (k *kmsCrypto) validateKeyAlgorithm(ctx context.Context, key, requested string) error {
-	publicKey, err := k.GetKey(ctx, key)
+	publicKey, err := k.getKey(ctx, key)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve public key: %w", err)
 	}

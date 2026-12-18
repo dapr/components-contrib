@@ -54,7 +54,7 @@ const (
 // with deadLetterErrorDetails=true, an app DROP response that includes a
 // message must surface on the dead-letter publish:
 //   - CloudEvent path: errordetails CE extension
-//   - rawPayload path: __error publish metadata (Kafka header → HTTP header)
+//   - rawPayload path: errordetails publish metadata (Kafka header → HTTP header)
 func TestKafkaDlqErrorDetails(t *testing.T) {
 	// Skipped until the runtime feature ships in the pinned daprd.
 	//
@@ -128,9 +128,9 @@ func TestKafkaDlqErrorDetails(t *testing.T) {
 		// to the app as HTTP headers (case-insensitive).
 		// Note: with escapeHeaders=true the value is URL-escaped (spaces → '+'),
 		// and proxies that drop underscore headers (nginx/gunicorn defaults)
-		// will omit __error entirely — those are runtime/docs concerns for
+		// will omit errordetails entirely — those are runtime/docs concerns for
 		// dapr/dapr#11003. This cert assumes escapeHeaders off (component default).
-		gotRawDetails = r.Header.Get("__error")
+		gotRawDetails = r.Header.Get("errordetails")
 		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -210,7 +210,7 @@ func TestKafkaDlqErrorDetails(t *testing.T) {
 			defer mu.Unlock()
 			return rawDlqDeliveries > 0 && gotRawDetails == dlqErrRawMessage
 		}, time.Minute, 100*time.Millisecond,
-			"raw DLQ subscriber should receive HTTP header __error=%q", dlqErrRawMessage)
+			"raw DLQ subscriber should receive HTTP header errordetails=%q", dlqErrRawMessage)
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -230,7 +230,7 @@ func TestKafkaDlqErrorDetails(t *testing.T) {
 		Step("publish CloudEvent message the app drops with details", publishCE).
 		Step("assert DLQ CloudEvent carries errordetails", assertCEErrorDetails).
 		Step("publish rawPayload message the app drops with details", publishRaw).
-		Step("assert raw DLQ delivery carries __error header", assertRawErrorDetails).
+		Step("assert raw DLQ delivery carries errordetails header", assertRawErrorDetails).
 		Step("stop sidecar", sidecar.Stop(sidecarNameDlqErr)).
 		Run()
 }

@@ -161,6 +161,38 @@ func TestThinkingMode(t *testing.T) {
 	})
 }
 
+func TestConfiguredHeaders(t *testing.T) {
+	t.Run("default transport", func(t *testing.T) {
+		assertConfiguredHeaders(t, "")
+	})
+	t.Run("thinking transport", func(t *testing.T) {
+		assertConfiguredHeaders(t, "disabled")
+	})
+	t.Run("rejects malformed metadata", func(t *testing.T) {
+		spark := NewSpark(logger.NewLogger("test"))
+		err := spark.Init(t.Context(), conversation.Metadata{Base: metadata.Base{
+			Properties: map[string]string{"key": "test-key", "headers": "[]"},
+		}})
+		require.ErrorContains(t, err, "headers must be a JSON object")
+	})
+}
+
+func assertConfiguredHeaders(t *testing.T, thinking string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "demo-tenant", r.Header.Get("X-Tenant-ID"))
+		assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{\"id\":\"1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"spark-x2.5\"," +
+			"\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}"))
+	}))
+	defer server.Close()
+	converse(t, map[string]string{
+		"key": "test-key", "endpoint": server.URL, "thinking": thinking,
+		"headers": "{\"X-Tenant-ID\":\"demo-tenant\"}",
+	})
+}
+
 func TestMaxTokens(t *testing.T) {
 	t.Run("default is sent as max_tokens", func(t *testing.T) {
 		server, bodies := captureServer(t)
@@ -181,7 +213,7 @@ func TestMaxTokens(t *testing.T) {
 
 func TestGetComponentMetadata(t *testing.T) {
 	md := NewSpark(logger.NewLogger("test")).(*Spark).GetComponentMetadata()
-	for _, name := range []string{"key", "model", "endpoint", "responseCacheTTL", "thinking", "maxTokens"} {
+	for _, name := range []string{"key", "model", "endpoint", "responseCacheTTL", "thinking", "maxTokens", "headers"} {
 		assert.Contains(t, md, name)
 	}
 	assert.NotContains(t, md, "Key")

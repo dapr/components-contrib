@@ -86,10 +86,15 @@ func (s *Spark) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 	md.Thinking = thinking
 
-	options := conversation.BuildOpenAIClientOptions(model, md.Key, md.Endpoint, nil)
+	headers, err := conversation.ParseHeaders(md.Headers)
+	if err != nil {
+		return err
+	}
+
+	options := conversation.BuildOpenAIClientOptions(model, md.Key, md.Endpoint, headers)
 	if thinking != "" {
 		options = append(options, openai.WithHTTPClient(&thinkingClient{
-			doer:     conversation.BuildHTTPClient(),
+			doer:     conversation.WithHeaders(conversation.BuildHTTPClient(), headers),
 			thinking: thinking,
 		}))
 	}

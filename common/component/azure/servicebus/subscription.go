@@ -62,6 +62,7 @@ type Subscription struct {
 	timeout              time.Duration
 	lockRenewalInterval  time.Duration
 	maxBulkSubCount      int
+	maxBulkSubAwait      time.Duration
 	retriableErrLimiter  ratelimit.Limiter
 	handleChan           chan struct{}
 	logger               logger.Logger
@@ -71,6 +72,7 @@ type SubscriptionOptions struct {
 	MaxActiveMessages     int
 	TimeoutInSec          int
 	MaxBulkSubCount       *int
+	MaxBulkSubAwait       time.Duration // Time to wait for more messages after the first one in a batch; 0 uses the SDK default
 	MaxRetriableEPS       int
 	MaxConcurrentHandlers int
 	Entity                string
@@ -104,6 +106,7 @@ func NewSubscription(opts SubscriptionOptions, logger logger.Logger) *Subscripti
 		lockRenewalInterval: time.Duration(opts.LockRenewalInSec) * time.Second,
 		sessionIdleTimeout:  opts.SessionIdleTimeout,
 		maxBulkSubCount:     *opts.MaxBulkSubCount,
+		maxBulkSubAwait:     opts.MaxBulkSubAwait,
 		requireSessions:     opts.RequireSessions,
 		logger:              logger,
 		// This is a pessimistic estimate of the number of total operations that can be active at any given time.
@@ -194,6 +197,12 @@ func (s *Subscription) ReceiveBlocking(parentCtx context.Context, handler Handle
 		s.logger.Debug("Exiting lock renewal loop for " + logMsg)
 	}()
 
+	// With nil options the SDK applies its own, very short, wait after the first message
+	var receiveOpts *azservicebus.ReceiveMessagesOptions
+	if s.maxBulkSubAwait > 0 {
+		receiveOpts = &azservicebus.ReceiveMessagesOptions{TimeAfterFirstMessage: s.maxBulkSubAwait}
+	}
+
 	// Receiver loop
 	for {
 		// This blocks if there are too many active operations already
@@ -224,7 +233,7 @@ func (s *Subscription) ReceiveBlocking(parentCtx context.Context, handler Handle
 		}
 
 		// This method blocks until we get a message or the context is canceled
-		msgs, err := receiver.ReceiveMessages(receiverCtx, s.maxBulkSubCount, nil)
+		msgs, err := receiver.ReceiveMessages(receiverCtx, s.maxBulkSubCount, receiveOpts)
 		if receiverCancel != nil {
 			receiverCancel()
 		}

@@ -115,6 +115,7 @@ func (a *azureServiceBus) BulkSubscribe(ctx context.Context, req pubsub.Subscrib
 			MaxActiveMessages:     a.metadata.MaxActiveMessages,
 			TimeoutInSec:          a.metadata.TimeoutInSec,
 			MaxBulkSubCount:       &maxBulkSubCount,
+			MaxBulkSubAwait:       time.Duration(req.BulkSubscribeConfig.MaxAwaitDurationMs) * time.Millisecond,
 			MaxRetriableEPS:       a.metadata.MaxRetriableErrorsPerSec,
 			MaxConcurrentHandlers: a.metadata.MaxConcurrentHandlers,
 			Entity:                "queue " + req.Topic,

@@ -828,6 +828,19 @@ const components = {
             'common/component/sql/migrations',
         ],
     },
+    'state.cockroachdb.v2': {
+        conformance: true,
+        conformanceSetup: 'docker-compose.sh cockroachdb',
+        sourcePkg: [
+            'state/cockroachdb',
+            'state/postgresql/v2',
+            'common/authentication/postgresql',
+            'common/component/postgresql/interfaces',
+            'common/component/postgresql/transactions',
+            'common/component/sql',
+            'common/component/sql/migrations',
+        ],
+    },
     'state.etcd.v1': {
         conformance: true,
         conformanceSetup: 'docker-compose.sh etcd',

@@ -19,8 +19,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -198,4 +201,99 @@ func TestReasoningWithResponseCacheOnResponsesAPI(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assert.Equal(t, 1, calls)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// TestReasoningNotSentToOpenAI verifies that reasoning a caller got from
+// another provider is not sent to OpenAI or Azure OpenAI, whose Chat
+// Completions APIs have no field for it, nor added to the cache key there.
+func TestReasoningNotSentToOpenAI(t *testing.T) {
+	const azure = "https://test.openai.azure.com"
+
+	tests := []struct {
+		name     string
+		props    map[string]string
+		env      map[string]string
+		wantURL  string
+		wantSent bool
+		// wantInitOnly is for an endpoint no request can be sent to.
+		wantInitOnly bool
+	}{
+		{name: "default endpoint", wantURL: "https://api.openai.com/v1/"},
+		{name: "explicit endpoint", props: map[string]string{"endpoint": "https://API.openai.com:443/v1"}, wantURL: "https://API.openai.com:443/v1/"},
+		{name: "regional endpoint", props: map[string]string{"endpoint": "https://eu.api.openai.com/v1"}, wantURL: "https://eu.api.openai.com/v1/"},
+		{name: "azure api type", props: map[string]string{"endpoint": "https://gateway.test", "apiType": "azure", "apiVersion": "2025-01-01"}, wantURL: "https://gateway.test/openai/deployments/"},
+		{name: "azure host", props: map[string]string{"endpoint": azure + "/openai/v1"}, wantURL: azure + "/openai/v1/"},
+		{name: "compatible server", props: map[string]string{"endpoint": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},
+		{name: "host that only contains the name", props: map[string]string{"endpoint": "https://notapi.openai.com.test/v1"}, wantURL: "https://notapi.openai.com.test/v1/", wantSent: true},
+		{name: "compatible server from OPENAI_BASE_URL", env: map[string]string{"OPENAI_BASE_URL": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},
+		{name: "compatible server from OPENAI_API_BASE", env: map[string]string{"OPENAI_API_BASE": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},
+		{name: "an endpoint that cannot be parsed", props: map[string]string{"endpoint": "https://llm test/v1"}, wantURL: "unused", wantInitOnly: true},
+		{name: "endpoint wins over the environment", props: map[string]string{"endpoint": "https://api.openai.com/v1"}, env: map[string]string{"OPENAI_BASE_URL": "https://ollama.com/v1"}, wantURL: "https://api.openai.com/v1/"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_BASE"} {
+				// Setenv restores the variable after the test; langchaingo tells an
+				// empty one from one that is not set.
+				t.Setenv(name, tt.env[name])
+				if tt.env[name] == "" {
+					require.NoError(t, os.Unsetenv(name))
+				}
+			}
+
+			// The component's client wraps http.DefaultTransport, so this stands in
+			// for every host.
+			var calls, withReasoning int
+			original := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = original })
+			http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				assert.True(t, strings.HasPrefix(req.URL.String(), tt.wantURL), "unexpected URL %s", req.URL)
+				raw, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if strings.Contains(string(raw), "thought") {
+					withReasoning++
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"id":"1","object":"chat.completion","model":"m","choices":[{"index":0,` +
+						`"finish_reason":"stop","message":{"role":"assistant","content":"answer"}}]}`)),
+				}, nil
+			})
+
+			props := map[string]string{"key": "test-key", "model": "m", "responseCacheTTL": "10m"}
+			maps.Copy(props, tt.props)
+			o := NewOpenAI(logger.NewLogger("test")).(*OpenAI)
+			require.NoError(t, o.Init(t.Context(), conversation.Metadata{Base: metadata.Base{Properties: props}}))
+
+			if tt.wantInitOnly {
+				assert.False(t, acceptsReasoning(o.md))
+				return
+			}
+
+			for _, reasoning := range []string{"one thought", "another thought"} {
+				_, err := o.Converse(t.Context(), &conversation.Request{Message: &[]llms.MessageContent{
+					{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q1"}}},
+					{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{conversation.ReasoningContent{Text: reasoning}, llms.TextContent{Text: "a1"}}},
+					{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q2"}}},
+				}})
+				require.NoError(t, err)
+			}
+
+			if tt.wantSent {
+				assert.Equal(t, 2, withReasoning, "the reasoning must be sent")
+				return
+			}
+			assert.Equal(t, 0, withReasoning, "the reasoning must not be sent")
+			assert.Equal(t, 1, calls, "both turns are the same request")
+		})
+	}
 }

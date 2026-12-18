@@ -19,10 +19,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
-	"strconv"
+	"slices"
 	"strings"
 )
 
@@ -63,7 +64,13 @@ func AssistantReasoningFromContext(ctx context.Context) []string {
 //   - On responses, it copies the reasoning field Ollama returns to
 //     reasoning_content, the field langchaingo reads, unless that is already set.
 //
-// Streamed responses are left as they are.
+// Streamed responses are left as they are. Any other response is read up to the
+// end of its JSON value, as langchaingo does, and is only rewritten when it
+// carries reasoning to copy.
+//
+// Redirects to another origin are refused for a request that carries
+// reasoning, so it is not sent there. The redirect policy of client also
+// applies.
 func WithReasoningField(client *http.Client, field string) *http.Client {
 	base := client.Transport
 	if base == nil {
@@ -72,7 +79,33 @@ func WithReasoningField(client *http.Client, field string) *http.Client {
 
 	c := *client
 	c.Transport = &reasoningTransport{base: base, field: field}
+	check := client.CheckRedirect
+	if check == nil {
+		check = defaultRedirect
+	}
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := check(req, via); err != nil {
+			return err
+		}
+		if hasReasoning(AssistantReasoningFromContext(req.Context())) {
+			return sameOriginRedirect(req, via)
+		}
+		return nil
+	}
 	return &c
+}
+
+// defaultRedirect is the policy of an http.Client with no CheckRedirect.
+func defaultRedirect(_ *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+// hasReasoning reports whether any assistant message has reasoning to send.
+func hasReasoning(reasoning []string) bool {
+	return slices.ContainsFunc(reasoning, func(text string) bool { return text != "" })
 }
 
 type reasoningTransport struct {
@@ -85,7 +118,7 @@ func (t *reasoningTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return t.base.RoundTrip(req)
 	}
 
-	if reasoning := AssistantReasoningFromContext(req.Context()); len(reasoning) > 0 && req.Body != nil {
+	if reasoning := AssistantReasoningFromContext(req.Context()); hasReasoning(reasoning) && req.Body != nil {
 		var err error
 		req, err = t.withReasoning(req, reasoning)
 		if err != nil {
@@ -97,7 +130,8 @@ func (t *reasoningTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil {
 		return nil, err
 	}
-	return mapResponseReasoning(resp)
+	mapResponseReasoning(resp)
+	return resp, nil
 }
 
 // withReasoning returns a copy of req whose body carries reasoning on its
@@ -172,35 +206,91 @@ func setAssistantReasoning(raw []byte, field string, reasoning []string) ([]byte
 
 // mapResponseReasoning copies the reasoning field to reasoning_content on the
 // messages of a successful JSON chat completion response. Any other response is
-// returned unchanged.
-func mapResponseReasoning(resp *http.Response) (*http.Response, error) {
+// left unchanged.
+//
+// It reads the body only up to the end of the JSON value, which langchaingo's
+// decoder holds in memory too, and leaves the rest to the caller. A response
+// that is complete but whose body then stalls or fails is therefore delivered,
+// as it is without this client.
+func mapResponseReasoning(resp *http.Response) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || resp.Body == nil {
-		return resp, nil
+		return
 	}
 	if !isJSON(resp.Header.Get("Content-Type")) {
-		return resp, nil
+		return
 	}
 
-	raw, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		return nil, err
-	}
+	var read bytes.Buffer
+	end, ok := readJSONObject(resp.Body, &read)
 
-	body := raw
-	if updated, ok := copyReasoningToReasoningContent(raw); ok {
-		body = updated
+	// Whatever happens, the caller reads the same bytes, and then any error of
+	// the body itself.
+	body := io.MultiReader(&read, resp.Body)
+	if ok {
+		value, rest := read.Bytes()[:end], read.Bytes()[end:]
+		if updated, changed := copyReasoningToReasoningContent(value); changed {
+			body = io.MultiReader(bytes.NewReader(updated), bytes.NewReader(rest), resp.Body)
+			resp.ContentLength = -1
+			resp.Header.Del("Content-Length")
+		}
 	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{body, resp.Body}
+}
 
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	return resp, nil
+// readJSONObject reads from r into buf until buf holds a whole JSON object, and
+// returns where the object ends in buf. It may read past that end. It reports
+// false when r holds something else or ends first. It only finds the end and
+// does not validate the object, so buf is the only copy it makes.
+func readJSONObject(r io.Reader, buf *bytes.Buffer) (int, bool) {
+	depth := 0
+	inString, escaped := false, false
+	for {
+		buf.Grow(bytes.MinRead)
+		chunk := buf.AvailableBuffer()
+		n, err := r.Read(chunk[:cap(chunk)])
+		chunk = chunk[:n]
+		start := buf.Len()
+		buf.Write(chunk)
+
+		for i, c := range chunk {
+			switch {
+			case escaped:
+				escaped = false
+			case inString:
+				escaped = c == '\\'
+				inString = c != '"'
+			case c == '{' || (c == '[' && depth > 0):
+				depth++
+			case depth == 0:
+				if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+					return 0, false
+				}
+			case c == '"':
+				inString = true
+			case c == '}' || c == ']':
+				depth--
+				if depth == 0 {
+					return start + i + 1, true
+				}
+			}
+		}
+		if err != nil {
+			return 0, false
+		}
+	}
 }
 
 // copyReasoningToReasoningContent reports false when the body is not a
 // response it understands or no message carries reasoning to copy.
 func copyReasoningToReasoningContent(raw []byte) ([]byte, bool) {
+	// Most responses carry no reasoning: skip parsing them.
+	if !bytes.Contains(raw, []byte(`"`+ReasoningField+`"`)) {
+		return nil, false
+	}
+
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, false

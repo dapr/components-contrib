@@ -22,8 +22,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -134,6 +137,11 @@ func TestReasoningFieldRequest(t *testing.T) {
 		assert.NotContains(t, messages[4], ReasoningField)
 	})
 
+	t.Run("reasoning for an assistant message that is not there is not sent", func(t *testing.T) {
+		got := sendThrough(t, ReasoningField, "/v1/chat/completions", chatRequest, []string{"", "", "thought 3"})
+		assert.True(t, bytes.Equal([]byte(chatRequest), got), "the body must be sent byte for byte")
+	})
+
 	t.Run("the body is sent byte for byte without reasoning in the context", func(t *testing.T) {
 		assert.True(t, bytes.Equal([]byte(chatRequest), sendThrough(t, ReasoningField, "/v1/chat/completions", chatRequest, nil)), "the body must be sent byte for byte")
 		assert.True(t, bytes.Equal([]byte(chatRequest), sendThrough(t, ReasoningField, "/v1/chat/completions", chatRequest, []string{"", ""})), "the body must be sent byte for byte")
@@ -166,7 +174,9 @@ func receiveThrough(t *testing.T, field string, status int, contentType, body st
 	defer got.Body.Close()
 	received, err := io.ReadAll(got.Body)
 	require.NoError(t, err)
-	assert.Equal(t, int64(len(received)), got.ContentLength)
+	if got.ContentLength >= 0 {
+		assert.Equal(t, int64(len(received)), got.ContentLength)
+	}
 	return received
 }
 
@@ -277,19 +287,10 @@ func TestReasoningFieldEdgeCases(t *testing.T) {
 		assert.Nil(t, resp)
 	})
 
-	t.Run("a response body that cannot be read fails the request", func(t *testing.T) {
-		client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       errReader{},
-			}, nil
-		})}, ReasoningField)
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://llm.test/v1/chat/completions", strings.NewReader(chatRequest))
-		require.NoError(t, err)
-		resp, err := client.Do(req) //nolint:bodyclose // there is no response
+	t.Run("a response body that cannot be read fails on read", func(t *testing.T) {
+		received, err := readThrough(t, errReader{})
 		require.ErrorContains(t, err, "read failed")
-		assert.Nil(t, resp)
+		assert.Empty(t, received)
 	})
 
 	t.Run("a response that is not a chat completion is returned as is", func(t *testing.T) {
@@ -298,8 +299,236 @@ func TestReasoningFieldEdgeCases(t *testing.T) {
 			`{"error":{"message":"model not found"}}`,
 			`{"choices":"nope"}`,
 			`{"choices":[{"message":"nope"}]}`,
+			`["reasoning"]`,
+			`{"choices":"nope","reasoning":"a"}`,
+			`{"choices":[{"message":"nope","reasoning":"a"}]}`,
 		} {
 			assert.True(t, bytes.Equal([]byte(reply), receiveThrough(t, ReasoningField, http.StatusOK, "application/json", reply)), "the body must be returned byte for byte: %s", reply)
 		}
+	})
+}
+
+// readThrough returns what a caller reads from a successful JSON response with
+// the given body, received through a client built with WithReasoningField.
+func readThrough(t *testing.T, body io.ReadCloser) ([]byte, error) {
+	t.Helper()
+
+	client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          body,
+			ContentLength: -1,
+		}, nil
+	})}, ReasoningField)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://llm.test/v1/chat/completions", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+// closeTracker records whether the body was closed.
+type closeTracker struct {
+	io.Reader
+
+	closed bool
+}
+
+func (c *closeTracker) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestReasoningFieldResponseBody(t *testing.T) {
+	const (
+		plain         = `{"choices":[{"message":{"role":"assistant","content":"x"}}]}`
+		withReasoning = `{"choices":[{"message":{"role":"assistant","content":"x","reasoning":"a"}}]}`
+	)
+
+	t.Run("a read failure after the JSON value reaches the caller after the value", func(t *testing.T) {
+		for _, reply := range []string{plain, withReasoning} {
+			received, err := readThrough(t, &closeTracker{Reader: io.MultiReader(strings.NewReader(reply), errReader{})})
+			require.ErrorContains(t, err, "read failed")
+			assert.True(t, json.Valid(received), "the whole value must be delivered: %s", received)
+		}
+	})
+
+	t.Run("a truncated value is delivered as it was, with its error", func(t *testing.T) {
+		received, err := readThrough(t, &closeTracker{Reader: io.MultiReader(strings.NewReader(`{"choices":[`), errReader{})})
+		require.ErrorContains(t, err, "read failed")
+		assert.True(t, bytes.Equal([]byte(`{"choices":[`), received), "the body must be returned byte for byte: %s", received)
+	})
+
+	t.Run("bytes after the value are kept", func(t *testing.T) {
+		received, err := readThrough(t, &closeTracker{Reader: strings.NewReader(withReasoning + "\n trailing")})
+		require.NoError(t, err)
+		assert.Contains(t, string(received), `"reasoning_content":"a"`)
+		assert.True(t, bytes.HasSuffix(received, []byte("}\n trailing")))
+	})
+
+	t.Run("the response does not wait for the end of the body", func(t *testing.T) {
+		for _, reply := range []string{plain, withReasoning} {
+			stalled, w := io.Pipe()
+			go func() { _, _ = io.WriteString(w, reply) }()
+
+			client := WithReasoningField(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       stalled,
+				}, nil
+			})}, ReasoningField)
+			done := make(chan error, 1)
+			go func() {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://llm.test/v1/chat/completions", strings.NewReader(`{}`))
+				if err != nil {
+					done <- err
+					return
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					done <- err
+					return
+				}
+				defer resp.Body.Close()
+				var value map[string]any
+				done <- json.NewDecoder(resp.Body).Decode(&value)
+			}()
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				_ = stalled.Close()
+				require.Fail(t, "the response waited for the end of a stalled body")
+			}
+		}
+	})
+
+	t.Run("the end of the value is found whatever its strings hold and however it arrives", func(t *testing.T) {
+		const reply = ` {"choices":[{"message":{"content":"} ] \" }} \\","reasoning":"a \"}\" b"}}]}`
+		received, err := readThrough(t, &closeTracker{Reader: io.MultiReader(iotest.OneByteReader(strings.NewReader(reply)), errReader{})})
+		require.ErrorContains(t, err, "read failed")
+
+		var decoded struct {
+			Choices []struct {
+				Message map[string]string `json:"message"`
+			} `json:"choices"`
+		}
+		require.NoError(t, json.Unmarshal(received, &decoded))
+		require.Len(t, decoded.Choices, 1)
+		assert.Equal(t, map[string]string{
+			"content":             `} ] " }} \`,
+			ReasoningField:        `a "}" b`,
+			ReasoningContentField: `a "}" b`,
+		}, decoded.Choices[0].Message)
+	})
+
+	t.Run("a large ordinary response is returned byte for byte", func(t *testing.T) {
+		large := `{"choices":[{"message":{"role":"assistant","content":"` + strings.Repeat("x", 5<<20) + `"}}]}`
+		received, err := readThrough(t, &closeTracker{Reader: strings.NewReader(large)})
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal([]byte(large), received))
+	})
+
+	t.Run("closing the response closes the provider's body", func(t *testing.T) {
+		for _, reply := range []string{plain, withReasoning, "not json"} {
+			body := &closeTracker{Reader: strings.NewReader(reply)}
+			_, err := readThrough(t, body)
+			require.NoError(t, err)
+			assert.True(t, body.closed)
+		}
+	})
+}
+
+// TestReasoningFieldRedirect verifies that reasoning is not sent to another
+// origin, and that redirects of requests without reasoning are unchanged.
+func TestReasoningFieldRedirect(t *testing.T) {
+	errPolicy := errors.New("refused by the client's own policy")
+
+	tests := []struct {
+		name          string
+		crossOrigin   bool
+		reasoning     []string
+		checkRedirect func(*http.Request, []*http.Request) error
+		wantErr       string
+		wantReasoning bool
+	}{
+		{name: "cross-origin with reasoning is refused", crossOrigin: true, reasoning: []string{"thought"}, wantErr: "another origin"},
+		{name: "cross-origin without reasoning is followed", crossOrigin: true},
+		{name: "cross-origin with only empty reasoning is followed", crossOrigin: true, reasoning: []string{""}},
+		{name: "same origin with reasoning is followed", reasoning: []string{"thought"}, wantReasoning: true},
+		{
+			name:          "the client's own policy still applies",
+			reasoning:     []string{"thought"},
+			checkRedirect: func(*http.Request, []*http.Request) error { return errPolicy },
+			wantErr:       errPolicy.Error(),
+		},
+	}
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, tt := range tests {
+			t.Run(strconv.Itoa(status)+" "+tt.name, func(t *testing.T) {
+				var final []byte
+				answer := func(w http.ResponseWriter, r *http.Request) {
+					final, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"choices":[]}`))
+				}
+				other := httptest.NewServer(http.HandlerFunc(answer))
+				defer other.Close()
+
+				var target string
+				mux := http.NewServeMux()
+				mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, target, status)
+				})
+				mux.HandleFunc("/v2/chat/completions", answer)
+				first := httptest.NewServer(mux)
+				defer first.Close()
+				target = first.URL + "/v2/chat/completions"
+				if tt.crossOrigin {
+					target = other.URL + "/v1/chat/completions"
+				}
+
+				client := WithReasoningField(&http.Client{CheckRedirect: tt.checkRedirect}, ReasoningField)
+				ctx := ContextWithAssistantReasoning(t.Context(), tt.reasoning)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, first.URL+"/v1/chat/completions", strings.NewReader(chatRequest))
+				require.NoError(t, err)
+				resp, err := client.Do(req)
+				if resp != nil {
+					defer resp.Body.Close()
+				}
+
+				if tt.wantErr != "" {
+					require.ErrorContains(t, err, tt.wantErr)
+					assert.Empty(t, final, "nothing must reach the redirect target")
+					return
+				}
+				require.NoError(t, err)
+				require.NotEmpty(t, final)
+				assert.Equal(t, tt.wantReasoning, strings.Contains(string(final), `"reasoning":"thought"`))
+			})
+		}
+	}
+
+	t.Run("a redirect loop is stopped", func(t *testing.T) {
+		requests := 0
+		loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			http.Redirect(w, r, "/v1/chat/completions", http.StatusTemporaryRedirect)
+		}))
+		defer loop.Close()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, loop.URL+"/v1/chat/completions", strings.NewReader(chatRequest))
+		require.NoError(t, err)
+		resp, err := WithReasoningField(&http.Client{}, ReasoningField).Do(req)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		require.ErrorContains(t, err, "stopped after 10 redirects")
+		assert.Equal(t, 10, requests)
 	})
 }

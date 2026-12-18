@@ -17,6 +17,7 @@ package ollama
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -89,4 +90,37 @@ func TestReasoningOnTheWire(t *testing.T) {
 	for _, i := range []int{0, 2} {
 		assert.NotContains(t, messages[i], conversation.ReasoningField)
 	}
+}
+
+// TestReasoningWithResponseCache verifies that two otherwise identical turns
+// with different reasoning each reach the provider when responses are cached.
+func TestReasoningWithResponseCache(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"1","object":"chat.completion","model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"answer %d"}}]}`, calls)
+	}))
+	defer server.Close()
+
+	o := NewOllama(logger.NewLogger("test")).(*Ollama)
+	require.NoError(t, o.Init(t.Context(), conversation.Metadata{
+		Base: metadata.Base{Properties: map[string]string{"key": "test-key", "endpoint": server.URL, "model": "m", "responseCacheTTL": "10m"}},
+	}))
+
+	answer := func(reasoning string) string {
+		t.Helper()
+		resp, err := o.Converse(t.Context(), &conversation.Request{Message: &[]llms.MessageContent{
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q1"}}},
+			{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{conversation.ReasoningContent{Text: reasoning}, llms.TextContent{Text: "a1"}}},
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q2"}}},
+		}})
+		require.NoError(t, err)
+		return resp.Outputs[0].Choices[0].Message.Content
+	}
+
+	assert.Equal(t, "answer 1", answer("one thought"))
+	assert.Equal(t, "answer 2", answer("another thought"))
+	assert.Equal(t, "answer 1", answer("one thought"), "the same turn is served from the cache")
+	assert.Equal(t, 2, calls)
 }

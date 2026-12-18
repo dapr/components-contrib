@@ -16,6 +16,8 @@ package conversation
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,13 +64,46 @@ func BuildOpenAIClientOptions(model, key, endpoint string, headers http.Header) 
 // This caches the final LLM responses (outputs) based on the input messages and call options.
 // When the same prompt with the same options is requested, the cached response is returned
 // without making an API call to the LLM provider, reducing latency and cost.
+// Reasoning sent back on assistant messages (see ContextWithAssistantReasoning)
+// is part of the request: prompts that differ only in it are cached apart.
 func CacheResponses(ctx context.Context, ttl *time.Duration, model llms.Model) (llms.Model, error) {
 	mem, err := inmemory.New(ctx, inmemory.WithExpiration(*ttl))
 	if err != nil {
 		return model, fmt.Errorf("failed to create llm cache: %s", err)
 	}
 
-	return cache.New(model, mem), nil
+	return cache.New(model, reasoningCache{mem}), nil
+}
+
+// reasoningCache adds the assistant reasoning in the context to the cache keys.
+// langchaingo computes them from the messages and options only, and the
+// reasoning is in neither.
+type reasoningCache struct {
+	cache.Backend
+}
+
+func (c reasoningCache) Get(ctx context.Context, key string) *llms.ContentResponse {
+	return c.Backend.Get(ctx, keyWithReasoning(ctx, key))
+}
+
+func (c reasoningCache) Put(ctx context.Context, key string, response *llms.ContentResponse) {
+	c.Backend.Put(ctx, keyWithReasoning(ctx, key), response)
+}
+
+// keyWithReasoning returns key unchanged when the context has no reasoning.
+func keyWithReasoning(ctx context.Context, key string) string {
+	reasoning := AssistantReasoningFromContext(ctx)
+	if !hasReasoning(reasoning) {
+		return key
+	}
+
+	// Each text is preceded by its length, so that different lists never hash
+	// the same input.
+	hash := sha256.New()
+	for _, text := range reasoning {
+		_, _ = fmt.Fprintf(hash, "%d:%s", len(text), text)
+	}
+	return key + ":" + hex.EncodeToString(hash.Sum(nil))
 }
 
 // BuildHTTPClient creates an HTTP client with timeout set to 0 to rely on context deadlines.

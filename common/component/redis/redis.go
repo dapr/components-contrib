@@ -70,11 +70,19 @@ type RedisPipeliner interface {
 	Do(ctx context.Context, args ...interface{})
 }
 
+type ReadResult struct {
+	Value any
+	Err   error
+}
+
 //nolint:interfacebloat
 type RedisClient interface {
 	IsNilValueError(error) bool
 	Context() context.Context
 	DoRead(ctx context.Context, args ...interface{}) (interface{}, error)
+	// DoReadPipeline returns results in command order, with Redis reply errors on
+	// the individual results and client or transport errors returned separately.
+	DoReadPipeline(ctx context.Context, commands [][]any) ([]ReadResult, error)
 	DoWrite(ctx context.Context, args ...interface{}) error
 	Del(ctx context.Context, keys ...string) error
 	Get(ctx context.Context, key string) (string, error)
@@ -93,6 +101,33 @@ type RedisClient interface {
 	XClaimJustIDResult(ctx context.Context, stream string, group string, consumer string, minIdleTime time.Duration, messageIDs []string) ([]string, error)
 	TxPipeline() RedisPipeliner
 	TTLResult(ctx context.Context, key string) (time.Duration, error)
+}
+
+func readPipelineResults[T interface{ Result() (any, error) }](commands []T, execErr error) ([]ReadResult, error) {
+	if isPipelineFailure(execErr) {
+		return nil, execErr
+	}
+
+	results := make([]ReadResult, len(commands))
+	for i, cmd := range commands {
+		value, err := cmd.Result()
+		// Exec can return an earlier command's Redis error when a later command
+		// fails on a different cluster node.
+		if isPipelineFailure(err) {
+			return nil, err
+		}
+		results[i] = ReadResult{Value: value, Err: err}
+	}
+	return results, nil
+}
+
+func isPipelineFailure(err error) bool {
+	// Both go-redis versions use this interface for Redis reply errors, including redis.Nil.
+	var replyErr interface {
+		error
+		RedisError()
+	}
+	return err != nil && !errors.As(err, &replyErr)
 }
 
 type ConfigurationSubscribeArgs struct {

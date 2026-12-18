@@ -213,8 +213,9 @@ func acceptsReasoning(md OpenAILangchainMetadata) bool {
 	if err != nil {
 		return false
 	}
-	// The leading dot also matches regional hosts, such as eu.api.openai.com.
-	host := "." + strings.ToLower(u.Hostname())
+	// The leading dot also matches regional hosts, such as eu.api.openai.com. A
+	// trailing dot is the absolute form of the same DNS name.
+	host := "." + strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	return !strings.HasSuffix(host, ".api.openai.com") && !strings.HasSuffix(host, ".openai.azure.com")
 }
 

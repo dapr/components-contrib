@@ -228,6 +228,8 @@ func TestReasoningNotSentToOpenAI(t *testing.T) {
 		{name: "azure api type", props: map[string]string{"endpoint": "https://gateway.test", "apiType": "azure", "apiVersion": "2025-01-01"}, wantURL: "https://gateway.test/openai/deployments/"},
 		{name: "azure host", props: map[string]string{"endpoint": azure + "/openai/v1"}, wantURL: azure + "/openai/v1/"},
 		{name: "compatible server", props: map[string]string{"endpoint": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},
+		{name: "OpenAI host with a trailing dot", props: map[string]string{"endpoint": "https://api.openai.com./v1"}, wantURL: "https://api.openai.com./v1/"},
+		{name: "Azure OpenAI host with a trailing dot", props: map[string]string{"endpoint": "https://test.openai.azure.com./openai/v1"}, wantURL: "https://test.openai.azure.com./openai/v1/"},
 		{name: "host that only contains the name", props: map[string]string{"endpoint": "https://notapi.openai.com.test/v1"}, wantURL: "https://notapi.openai.com.test/v1/", wantSent: true},
 		{name: "compatible server from OPENAI_BASE_URL", env: map[string]string{"OPENAI_BASE_URL": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},
 		{name: "compatible server from OPENAI_API_BASE", env: map[string]string{"OPENAI_API_BASE": "https://ollama.com/v1"}, wantURL: "https://ollama.com/v1/", wantSent: true},

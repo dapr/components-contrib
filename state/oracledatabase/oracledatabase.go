@@ -48,6 +48,7 @@ func newOracleDatabaseStateStore(logger logger.Logger, dba dbAccess) *OracleData
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:   logger,
 		dbaccess: dba,
@@ -76,6 +77,11 @@ func (o *OracleDatabase) Delete(ctx context.Context, req *state.DeleteRequest) e
 // Get returns an entity from store.
 func (o *OracleDatabase) Get(ctx context.Context, req *state.GetRequest) (*state.GetResponse, error) {
 	return o.dbaccess.Get(ctx, req)
+}
+
+// KeysLike returns the keys that match a SQL LIKE pattern.
+func (o *OracleDatabase) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	return o.dbaccess.KeysLike(ctx, req)
 }
 
 func (o *OracleDatabase) BulkGet(ctx context.Context, req []state.GetRequest, opts state.BulkGetOpts) ([]state.BulkGetResponse, error) {

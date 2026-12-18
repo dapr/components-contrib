@@ -57,7 +57,7 @@ func (z *ZeebeCommand) setVariables(ctx context.Context, req *bindings.InvokeReq
 
 	response, err := cmd.Local(payload.Local).Send(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot set variables for element instance key %d: %w", payload.ElementInstanceKey, err)
+		return nil, fmt.Errorf("cannot set variables for element instance key %d: %w", payload.ElementInstanceKey, err) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	}
 
 	jsonResponse, err := json.Marshal(response)

@@ -238,7 +238,6 @@ func parseConnectionString(meta oracleDatabaseMetadata) (string, error) {
 
 	if meta.OracleWalletLocation != "" {
 		options["WALLET"] = meta.OracleWalletLocation
-		options["TRACE FILE"] = "trace.log"
 		options["SSL"] = "enable"
 		options["SSL Verify"] = "false"
 	}
@@ -707,7 +706,10 @@ func tableExists(db *sql.DB, tableName string) (bool, error) {
 	return true, nil
 }
 
-func (o *oracleDatabaseAccess) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+func (o *oracleDatabaseAccess) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	if len(req.Pattern) == 0 {
+		return nil, state.ErrKeysLikeEmptyPattern
+	}
 	if o.db == nil {
 		return nil, errors.New("oracle db not initialized")
 	}
@@ -731,7 +733,7 @@ func (o *oracleDatabaseAccess) KeysLike(ctx context.Context, req state.KeysLikeR
 
 	if req.PageSize != nil && *req.PageSize > 0 {
 		pageSize = *req.PageSize
-		take := int64(pageSize + 1)
+		take := int64(pageSize) + 1
 
 		query = fmt.Sprintf(`
 SELECT key FROM (
@@ -775,9 +777,10 @@ FROM %s
 
 	//nolint:gosec
 	if pageSize > 0 && uint32(len(keys)) > pageSize {
-		next := keys[pageSize]
-		resp.ContinuationToken = &next
 		keys = keys[:pageSize]
+		// The next page seeks with key > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
 	}
 
 	resp.Keys = append(resp.Keys, keys...)

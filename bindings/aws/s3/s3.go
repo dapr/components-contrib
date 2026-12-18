@@ -57,6 +57,9 @@ const (
 	metadataStorageClass = "storageClass"
 	metadataTags         = "tags"
 
+	metadataServerSideEncryption = "serverSideEncryption"
+	metadataSSEKMSKeyID          = "sseKmsKeyId"
+
 	metatadataContentType = "Content-Type"
 	metadataKey           = "key"
 
@@ -95,6 +98,12 @@ type s3Metadata struct {
 	FilePath       string `json:"filePath" mapstructure:"filePath"   mdignore:"true"`
 	PresignTTL     string `json:"presignTTL" mapstructure:"presignTTL"  mdignore:"true"`
 	StorageClass   string `json:"storageClass" mapstructure:"storageClass"  mdignore:"true"`
+	// ServerSideEncryption is sent as the x-amz-server-side-encryption header
+	// on every upload. Empty means no header is sent.
+	ServerSideEncryption string `json:"serverSideEncryption" mapstructure:"serverSideEncryption"`
+	// SSEKMSKeyID is sent as the x-amz-server-side-encryption-aws-kms-key-id
+	// header. Only valid with a KMS ServerSideEncryption value.
+	SSEKMSKeyID string `json:"sseKmsKeyId" mapstructure:"sseKmsKeyId"`
 }
 
 type createResponse struct {
@@ -281,6 +290,12 @@ func (s *AWSS3) create(ctx context.Context, req *bindings.InvokeRequest) (*bindi
 	}
 	if storageClass != nil {
 		uploadIn.StorageClass = tmtypes.StorageClass(*storageClass)
+	}
+	if metadata.ServerSideEncryption != "" {
+		uploadIn.ServerSideEncryption = tmtypes.ServerSideEncryption(metadata.ServerSideEncryption)
+	}
+	if metadata.SSEKMSKeyID != "" {
+		uploadIn.SSEKMSKeyID = ptr.Of(metadata.SSEKMSKeyID)
 	}
 	if tagging != nil {
 		uploadIn.Tagging = tagging
@@ -681,6 +696,12 @@ func (s *AWSS3) bulkCreate(ctx context.Context, req *bindings.InvokeRequest) (*b
 			if it.ContentType != nil {
 				uploadIn.ContentType = it.ContentType
 			}
+			if metadata.ServerSideEncryption != "" {
+				uploadIn.ServerSideEncryption = tmtypes.ServerSideEncryption(metadata.ServerSideEncryption)
+			}
+			if metadata.SSEKMSKeyID != "" {
+				uploadIn.SSEKMSKeyID = ptr.Of(metadata.SSEKMSKeyID)
+			}
 
 			uploadOut, uerr := s.tmClient.UploadObject(ctx, uploadIn)
 			if uerr != nil {
@@ -820,7 +841,25 @@ func (s *AWSS3) parseMetadata(md bindings.Metadata) (*s3Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = m.validateServerSideEncryption(); err != nil {
+		return nil, err
+	}
 	return &m, nil
+}
+
+func (metadata s3Metadata) validateServerSideEncryption() error {
+	switch tmtypes.ServerSideEncryption(metadata.ServerSideEncryption) {
+	case "", tmtypes.ServerSideEncryptionAes256:
+		if metadata.SSEKMSKeyID != "" {
+			return fmt.Errorf("%s requires %s to be %q or %q", metadataSSEKMSKeyID, metadataServerSideEncryption,
+				tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
+		}
+	case tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse:
+	default:
+		return fmt.Errorf("invalid %s %q: must be %q, %q or %q", metadataServerSideEncryption, metadata.ServerSideEncryption,
+			tmtypes.ServerSideEncryptionAes256, tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
+	}
+	return nil
 }
 
 // Helper for parsing s3 tags metadata
@@ -865,6 +904,18 @@ func (metadata s3Metadata) mergeWithRequestMetadata(req *bindings.InvokeRequest)
 
 	if val, ok := req.Metadata[metadataStorageClass]; ok && val != "" {
 		merged.StorageClass = val
+	}
+
+	if val, ok := req.Metadata[metadataServerSideEncryption]; ok && val != "" {
+		merged.ServerSideEncryption = val
+	}
+
+	if val, ok := req.Metadata[metadataSSEKMSKeyID]; ok && val != "" {
+		merged.SSEKMSKeyID = val
+	}
+
+	if err := merged.validateServerSideEncryption(); err != nil {
+		return merged, err
 	}
 
 	return merged, nil

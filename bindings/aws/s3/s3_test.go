@@ -1379,3 +1379,202 @@ func TestBulkMultipleConcurrency(t *testing.T) {
 		assert.NotEmpty(t, r.Data)
 	}
 }
+
+const (
+	headerServerSideEncryption = "X-Amz-Server-Side-Encryption"
+	headerSSEKMSKeyID          = "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"
+	testKMSKeyARN              = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+)
+
+// headerRecordingS3Server accepts every PUT and records its headers by path.
+func headerRecordingS3Server(t *testing.T) (*httptest.Server, func(path string) http.Header) {
+	t.Helper()
+	var mu sync.Mutex
+	puts := make(map[string]http.Header)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			http.Error(w, "unsupported method", http.StatusMethodNotAllowed)
+			return
+		}
+		//nolint:errcheck
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		puts[r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, func(path string) http.Header {
+		mu.Lock()
+		defer mu.Unlock()
+		return puts[path]
+	}
+}
+
+func sseMetadata(properties map[string]string) bindings.Metadata {
+	m := bindings.Metadata{}
+	m.Properties = properties
+	return m
+}
+
+func TestParseMetadataServerSideEncryption(t *testing.T) {
+	t.Run("accepts aws:kms with a key", func(t *testing.T) {
+		s3 := AWSS3{}
+		meta, err := s3.parseMetadata(sseMetadata(map[string]string{
+			"bucket":               "test",
+			"serverSideEncryption": "aws:kms",
+			"sseKmsKeyId":          testKMSKeyARN,
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "aws:kms", meta.ServerSideEncryption)
+		assert.Equal(t, testKMSKeyARN, meta.SSEKMSKeyID)
+	})
+
+	t.Run("accepts AES256 without a key", func(t *testing.T) {
+		s3 := AWSS3{}
+		meta, err := s3.parseMetadata(sseMetadata(map[string]string{
+			"bucket":               "test",
+			"serverSideEncryption": "AES256",
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, "AES256", meta.ServerSideEncryption)
+	})
+
+	t.Run("rejects an unknown algorithm", func(t *testing.T) {
+		s3 := AWSS3{}
+		_, err := s3.parseMetadata(sseMetadata(map[string]string{
+			"bucket":               "test",
+			"serverSideEncryption": "kms",
+		}))
+		require.ErrorContains(t, err, "serverSideEncryption")
+	})
+
+	t.Run("rejects a key without a KMS algorithm", func(t *testing.T) {
+		s3 := AWSS3{}
+		_, err := s3.parseMetadata(sseMetadata(map[string]string{
+			"bucket":      "test",
+			"sseKmsKeyId": testKMSKeyARN,
+		}))
+		require.ErrorContains(t, err, "sseKmsKeyId")
+
+		_, err = s3.parseMetadata(sseMetadata(map[string]string{
+			"bucket":               "test",
+			"serverSideEncryption": "AES256",
+			"sseKmsKeyId":          testKMSKeyARN,
+		}))
+		require.ErrorContains(t, err, "sseKmsKeyId")
+	})
+}
+
+func TestMergeWithRequestMetadataServerSideEncryption(t *testing.T) {
+	t.Run("request metadata overrides component metadata", func(t *testing.T) {
+		meta := s3Metadata{Bucket: "test", ServerSideEncryption: "AES256"}
+
+		merged, err := meta.mergeWithRequestMetadata(&bindings.InvokeRequest{Metadata: map[string]string{
+			"serverSideEncryption": "aws:kms",
+			"sseKmsKeyId":          testKMSKeyARN,
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, "aws:kms", merged.ServerSideEncryption)
+		assert.Equal(t, testKMSKeyARN, merged.SSEKMSKeyID)
+	})
+
+	t.Run("rejects an invalid combination", func(t *testing.T) {
+		meta := s3Metadata{Bucket: "test", ServerSideEncryption: "AES256"}
+
+		_, err := meta.mergeWithRequestMetadata(&bindings.InvokeRequest{Metadata: map[string]string{
+			"sseKmsKeyId": testKMSKeyARN,
+		}})
+		require.ErrorContains(t, err, "sseKmsKeyId")
+	})
+}
+
+func TestCreateServerSideEncryption(t *testing.T) {
+	t.Run("sends no encryption headers by default", func(t *testing.T) {
+		srv, putHeaders := headerRecordingS3Server(t)
+		s := newTestAWSS3(t, srv.URL)
+
+		_, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data:     []byte("hello"),
+			Metadata: map[string]string{"key": "plain.txt"},
+		})
+		require.NoError(t, err)
+
+		headers := putHeaders("/test/plain.txt")
+		require.NotNil(t, headers)
+		assert.Empty(t, headers.Get(headerServerSideEncryption))
+		assert.Empty(t, headers.Get(headerSSEKMSKeyID))
+	})
+
+	t.Run("sends the encryption headers from component metadata", func(t *testing.T) {
+		srv, putHeaders := headerRecordingS3Server(t)
+		s := newTestAWSS3(t, srv.URL)
+		s.metadata.ServerSideEncryption = "aws:kms"
+		s.metadata.SSEKMSKeyID = testKMSKeyARN
+
+		_, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data:     []byte("hello"),
+			Metadata: map[string]string{"key": "kms.txt"},
+		})
+		require.NoError(t, err)
+
+		headers := putHeaders("/test/kms.txt")
+		require.NotNil(t, headers)
+		assert.Equal(t, "aws:kms", headers.Get(headerServerSideEncryption))
+		assert.Equal(t, testKMSKeyARN, headers.Get(headerSSEKMSKeyID))
+	})
+
+	t.Run("sends the encryption headers from request metadata", func(t *testing.T) {
+		srv, putHeaders := headerRecordingS3Server(t)
+		s := newTestAWSS3(t, srv.URL)
+
+		_, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data: []byte("hello"),
+			Metadata: map[string]string{
+				"key":                  "aes.txt",
+				"serverSideEncryption": "AES256",
+			},
+		})
+		require.NoError(t, err)
+
+		headers := putHeaders("/test/aes.txt")
+		require.NotNil(t, headers)
+		assert.Equal(t, "AES256", headers.Get(headerServerSideEncryption))
+		assert.Empty(t, headers.Get(headerSSEKMSKeyID))
+	})
+}
+
+func TestBulkCreateServerSideEncryption(t *testing.T) {
+	srv, putHeaders := headerRecordingS3Server(t)
+	s := newTestAWSS3(t, srv.URL)
+	s.metadata.ServerSideEncryption = "aws:kms"
+	s.metadata.SSEKMSKeyID = testKMSKeyARN
+
+	payload, err := json.Marshal(bulkCreatePayload{
+		Items: []bulkCreateItem{
+			{Key: "a.txt", Data: ptr.Of("a")},
+			{Key: "b.txt", Data: ptr.Of("b")},
+		},
+	})
+	require.NoError(t, err)
+
+	resp, err := s.bulkCreate(t.Context(), &bindings.InvokeRequest{
+		Data:     payload,
+		Metadata: map[string]string{},
+	})
+	require.NoError(t, err)
+
+	var results []bulkItemResult
+	require.NoError(t, json.Unmarshal(resp.Data, &results))
+	require.Len(t, results, 2)
+
+	for _, r := range results {
+		assert.Empty(t, r.Error)
+		headers := putHeaders("/test/" + r.Key)
+		require.NotNil(t, headers)
+		assert.Equal(t, "aws:kms", headers.Get(headerServerSideEncryption))
+		assert.Equal(t, testKMSKeyARN, headers.Get(headerSSEKMSKeyID))
+	}
+}

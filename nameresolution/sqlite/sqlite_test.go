@@ -265,7 +265,7 @@ func TestSqliteNameResolverCleanupBoundary(t *testing.T) {
 	assert.Equal(t, []string{"127.0.0.1:1234", "in-grace"}, addresses)
 }
 
-func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
+func TestSqliteNameResolverInitFailure(t *testing.T) {
 	md := func(dbPath string) nameresolution.Metadata {
 		return nameresolution.Metadata{
 			Instance: nameresolution.Instance{
@@ -287,14 +287,7 @@ func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
 		_, err = db.Exec(query)
 		require.NoError(t, err)
 	}
-	assertClosed := func(t *testing.T, nr *resolver) {
-		t.Helper()
-		assert.True(t, nr.closed.Load(), "resolver must be closed")
-		require.NotNil(t, nr.db)
-		require.ErrorContains(t, nr.db.Ping(), "database is closed")
-	}
-
-	t.Run("migration fails after the connection is opened", func(t *testing.T) {
+	t.Run("migration failure cleans up the database", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "nr.db")
 		// A hosts table that the migrations did not create makes migration 0 fail
 		execRaw(t, dbPath, "CREATE TABLE hosts (id INTEGER)")
@@ -302,10 +295,11 @@ func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
 		nr := NewResolver(logger.NewLogger("test")).(*resolver)
 		err := nr.Init(t.Context(), md(dbPath))
 		require.ErrorContains(t, err, "failed to perform migrations")
-		assertClosed(t, nr)
+		require.NotNil(t, nr.db)
+		require.ErrorContains(t, nr.db.Ping(), "database is closed")
 	})
 
-	t.Run("registration fails after the garbage collector is started", func(t *testing.T) {
+	t.Run("registration failure keeps the database open for lookups", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "nr.db")
 
 		// Run the migrations once, then block inserts into the hosts table
@@ -317,9 +311,15 @@ func TestSqliteNameResolverInitFailureCleansUp(t *testing.T) {
 		nr := NewResolver(logger.NewLogger("test")).(*resolver)
 		err := nr.Init(t.Context(), md(dbPath))
 		require.ErrorContains(t, err, "failed to register host")
-		assert.NotContains(t, err.Error(), "no row deleted", "Close must not deregister a host that was never registered")
-		require.NotNil(t, nr.gc)
-		assertClosed(t, nr)
+		// daprd keeps the resolver after a failed Init and still calls ResolveID for outbound invocations
+		t.Cleanup(func() { require.NoError(t, nr.Close()) })
+		assert.Empty(t, nr.registrationID, "a host that was never registered must not be deregistered")
+
+		execRaw(t, dbPath, "DROP TRIGGER block_insert")
+		execRaw(t, dbPath, "INSERT INTO hosts VALUES ('other', 'other:1', 'otherapp', '', unixepoch(CURRENT_TIMESTAMP))")
+		addr, err := nr.ResolveID(t.Context(), nameresolution.ResolveRequest{ID: "otherapp"})
+		require.NoError(t, err)
+		assert.Equal(t, "other:1", addr)
 	})
 }
 

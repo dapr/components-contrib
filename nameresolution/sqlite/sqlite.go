@@ -64,20 +64,12 @@ func NewResolver(logger logger.Logger) nameresolution.Resolver {
 }
 
 // Init initializes the name resolver.
-func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) (err error) {
+func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
 	if s.closed.Load() {
 		return errors.New("component is closed")
 	}
 
-	// The runtime does not call Close when Init fails.
-	// Release anything acquired before the error (DB connection, GC).
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, s.Close())
-		}
-	}()
-
-	err = s.metadata.InitWithMetadata(md)
+	err := s.metadata.InitWithMetadata(md)
 	if err != nil {
 		return err
 	}
@@ -106,7 +98,8 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) (err er
 		MetadataTableName: s.metadata.MetadataTableName,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to perform migrations: %w", err)
+		// The runtime does not call Close when Init fails, and ResolveID cannot work without the hosts table
+		return errors.Join(fmt.Errorf("failed to perform migrations: %w", err), s.db.Close())
 	}
 
 	// Init the background GC
@@ -116,6 +109,7 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) (err er
 	}
 
 	// Register the host and update in background
+	// If this fails, keep the connection open: daprd keeps the resolver after a failed Init and calls ResolveID for outbound invocations
 	err = s.registerHost(ctx)
 	if err != nil {
 		return err

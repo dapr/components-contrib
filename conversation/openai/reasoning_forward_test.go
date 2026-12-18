@@ -169,3 +169,33 @@ func TestReasoningWithResponseCache(t *testing.T) {
 	assert.Equal(t, "answer 1", answer("one thought"), "the same turn is served from the cache")
 	assert.Equal(t, 2, calls)
 }
+
+// TestReasoningWithResponseCacheOnResponsesAPI verifies that turns that differ
+// only in reasoning share a cache entry with useResponsesAPI, which does not
+// send it: both are the same request.
+func TestReasoningWithResponseCacheOnResponsesAPI(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}`))
+	}))
+	defer server.Close()
+
+	o := NewOpenAI(logger.NewLogger("test")).(*OpenAI)
+	require.NoError(t, o.Init(t.Context(), conversation.Metadata{
+		Base: metadata.Base{Properties: map[string]string{
+			"key": "test-key", "endpoint": server.URL, "model": "m", "responseCacheTTL": "10m", "useResponsesAPI": "true",
+		}},
+	}))
+
+	for _, reasoning := range []string{"one thought", "another thought"} {
+		_, err := o.Converse(t.Context(), &conversation.Request{Message: &[]llms.MessageContent{
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q1"}}},
+			{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{conversation.ReasoningContent{Text: reasoning}, llms.TextContent{Text: "a1"}}},
+			{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q2"}}},
+		}})
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, calls)
+}

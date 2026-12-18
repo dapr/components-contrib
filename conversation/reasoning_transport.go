@@ -68,9 +68,8 @@ func AssistantReasoningFromContext(ctx context.Context) []string {
 // end of its JSON value, as langchaingo does, and is only rewritten when it
 // carries reasoning to copy.
 //
-// Redirects to another origin are refused for a request that carries
-// reasoning, so it is not sent there. The redirect policy of client also
-// applies.
+// A redirect that would send the reasoning to another origin is refused. The
+// redirect policy of client also applies.
 func WithReasoningField(client *http.Client, field string) *http.Client {
 	base := client.Transport
 	if base == nil {
@@ -87,7 +86,8 @@ func WithReasoningField(client *http.Client, field string) *http.Client {
 		if err := check(req, via); err != nil {
 			return err
 		}
-		if hasReasoning(AssistantReasoningFromContext(req.Context())) {
+		// Only 307 and 308 redirects keep the POST and its body.
+		if req.Method == http.MethodPost && hasReasoning(AssistantReasoningFromContext(req.Context())) {
 			return sameOriginRedirect(req, via)
 		}
 		return nil
@@ -204,6 +204,11 @@ func setAssistantReasoning(raw []byte, field string, reasoning []string) ([]byte
 	return updated, true
 }
 
+// failedReader returns err on every read.
+type failedReader struct{ err error }
+
+func (r failedReader) Read([]byte) (int, error) { return 0, r.err }
+
 // mapResponseReasoning copies the reasoning field to reasoning_content on the
 // messages of a successful JSON chat completion response. Any other response is
 // left unchanged.
@@ -221,15 +226,19 @@ func mapResponseReasoning(resp *http.Response) {
 	}
 
 	var read bytes.Buffer
-	end, ok := readJSONObject(resp.Body, &read)
+	end, err := readJSONObject(resp.Body, &read)
 
 	// Whatever happens, the caller reads the same bytes, and then any error of
 	// the body itself.
-	body := io.MultiReader(&read, resp.Body)
-	if ok {
+	tail := io.Reader(resp.Body)
+	if err != nil {
+		tail = failedReader{err}
+	}
+	body := io.MultiReader(&read, tail)
+	if end > 0 {
 		value, rest := read.Bytes()[:end], read.Bytes()[end:]
 		if updated, changed := copyReasoningToReasoningContent(value); changed {
-			body = io.MultiReader(bytes.NewReader(updated), bytes.NewReader(rest), resp.Body)
+			body = io.MultiReader(bytes.NewReader(updated), bytes.NewReader(rest), tail)
 			resp.ContentLength = -1
 			resp.Header.Del("Content-Length")
 		}
@@ -241,10 +250,11 @@ func mapResponseReasoning(resp *http.Response) {
 }
 
 // readJSONObject reads from r into buf until buf holds a whole JSON object, and
-// returns where the object ends in buf. It may read past that end. It reports
-// false when r holds something else or ends first. It only finds the end and
-// does not validate the object, so buf is the only copy it makes.
-func readJSONObject(r io.Reader, buf *bytes.Buffer) (int, bool) {
+// returns where the object ends in buf, or 0 when r holds something else or ends
+// first. It may read past that end. The error is the one r returned, if any,
+// also when buf holds the whole object. It only finds the end and does not
+// validate the object, so buf is the only copy it makes.
+func readJSONObject(r io.Reader, buf *bytes.Buffer) (int, error) {
 	depth := 0
 	inString, escaped := false, false
 	for {
@@ -266,19 +276,19 @@ func readJSONObject(r io.Reader, buf *bytes.Buffer) (int, bool) {
 				depth++
 			case depth == 0:
 				if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-					return 0, false
+					return 0, err
 				}
 			case c == '"':
 				inString = true
 			case c == '}' || c == ']':
 				depth--
 				if depth == 0 {
-					return start + i + 1, true
+					return start + i + 1, err
 				}
 			}
 		}
 		if err != nil {
-			return 0, false
+			return 0, err
 		}
 	}
 }

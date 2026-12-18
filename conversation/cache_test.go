@@ -38,12 +38,12 @@ func (m *countingModel) Call(context.Context, string, ...llms.CallOption) (strin
 	return "", nil
 }
 
-// TestCacheResponsesReasoning verifies that the reasoning sent back on the
+// TestCacheResponsesWithReasoning verifies that the reasoning sent back on the
 // assistant messages, which travels in the context, is part of the cache key.
-func TestCacheResponsesReasoning(t *testing.T) {
+func TestCacheResponsesWithReasoning(t *testing.T) {
 	model := &countingModel{}
 	ttl := time.Minute
-	cached, err := CacheResponses(t.Context(), &ttl, model)
+	cached, err := CacheResponsesWithReasoning(t.Context(), &ttl, model)
 	require.NoError(t, err)
 
 	messages := []llms.MessageContent{{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q"}}}}
@@ -67,4 +67,20 @@ func TestCacheResponsesReasoning(t *testing.T) {
 	assert.Equal(t, "1", answer([]string{"", ""}), "empty reasoning is not sent, so it is the same request")
 	assert.Equal(t, "2", answer([]string{"a", ""}), "a request with the same reasoning is served from the cache")
 	assert.Equal(t, 4, model.calls)
+}
+
+// TestCacheResponsesIgnoresReasoning verifies that a provider that is not sent
+// the reasoning still gets cache hits for requests that differ only in it.
+func TestCacheResponsesIgnoresReasoning(t *testing.T) {
+	model := &countingModel{}
+	ttl := time.Minute
+	cached, err := CacheResponses(t.Context(), &ttl, model)
+	require.NoError(t, err)
+
+	messages := []llms.MessageContent{{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "q"}}}}
+	for _, reasoning := range []string{"a", "b"} {
+		_, err = cached.GenerateContent(ContextWithAssistantReasoning(t.Context(), []string{reasoning}), messages)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, model.calls)
 }

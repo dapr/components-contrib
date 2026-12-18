@@ -167,7 +167,12 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 
 	if md.ResponseCacheTTL != nil {
-		cachedModel, cacheErr := conversation.CacheResponses(ctx, md.ResponseCacheTTL, o.Model)
+		cacheResponses := conversation.CacheResponsesWithReasoning
+		if md.UseResponsesAPI {
+			// The Responses API path does not send reasoning back.
+			cacheResponses = conversation.CacheResponses
+		}
+		cachedModel, cacheErr := cacheResponses(ctx, md.ResponseCacheTTL, o.Model)
 		if cacheErr != nil {
 			return cacheErr
 		}

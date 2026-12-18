@@ -64,12 +64,25 @@ func BuildOpenAIClientOptions(model, key, endpoint string, headers http.Header) 
 // This caches the final LLM responses (outputs) based on the input messages and call options.
 // When the same prompt with the same options is requested, the cached response is returned
 // without making an API call to the LLM provider, reducing latency and cost.
-// Reasoning sent back on assistant messages (see ContextWithAssistantReasoning)
-// is part of the request: prompts that differ only in it are cached apart.
+// A component that sends back the reasoning of assistant messages uses
+// CacheResponsesWithReasoning instead.
 func CacheResponses(ctx context.Context, ttl *time.Duration, model llms.Model) (llms.Model, error) {
 	mem, err := inmemory.New(ctx, inmemory.WithExpiration(*ttl))
 	if err != nil {
 		return model, fmt.Errorf("failed to create llm cache: %s", err)
+	}
+
+	return cache.New(model, mem), nil
+}
+
+// CacheResponsesWithReasoning is CacheResponses for a model whose client is
+// built with WithReasoningField. The reasoning sent back on assistant messages
+// (see ContextWithAssistantReasoning) is part of its requests, so prompts that
+// differ only in it are cached apart.
+func CacheResponsesWithReasoning(ctx context.Context, ttl *time.Duration, model llms.Model) (llms.Model, error) {
+	mem, err := inmemory.New(ctx, inmemory.WithExpiration(*ttl))
+	if err != nil {
+		return model, fmt.Errorf("failed to create llm cache: %w", err)
 	}
 
 	return cache.New(model, reasoningCache{mem}), nil

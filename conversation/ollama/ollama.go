@@ -90,7 +90,7 @@ func (o *Ollama) Init(ctx context.Context, meta conversation.Metadata) error {
 	o.SetPostCallOptions(openai.WithLegacyMaxTokensField())
 
 	if md.ResponseCacheTTL != nil {
-		cachedModel, cacheErr := conversation.CacheResponses(ctx, md.ResponseCacheTTL, o.Model)
+		cachedModel, cacheErr := conversation.CacheResponsesWithReasoning(ctx, md.ResponseCacheTTL, o.Model)
 		if cacheErr != nil {
 			return cacheErr
 		}

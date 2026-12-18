@@ -329,6 +329,22 @@ func readThrough(t *testing.T, body io.ReadCloser) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+// failOnce returns its data and an error in one read, and EOF after that.
+type failOnce struct {
+	data string
+	done bool
+}
+
+func (f *failOnce) Read(p []byte) (int, error) {
+	if f.done {
+		return 0, io.EOF
+	}
+	f.done = true
+	return copy(p, f.data), errors.New("read failed")
+}
+
+func (f *failOnce) Close() error { return nil }
+
 // closeTracker records whether the body was closed.
 type closeTracker struct {
 	io.Reader
@@ -352,6 +368,14 @@ func TestReasoningFieldResponseBody(t *testing.T) {
 			received, err := readThrough(t, &closeTracker{Reader: io.MultiReader(strings.NewReader(reply), errReader{})})
 			require.ErrorContains(t, err, "read failed")
 			assert.True(t, json.Valid(received), "the whole value must be delivered: %s", received)
+		}
+	})
+
+	t.Run("a read failure is kept when the body reports it only once", func(t *testing.T) {
+		for _, reply := range []string{plain, withReasoning, `{"choices":[`} {
+			received, err := readThrough(t, &failOnce{data: reply})
+			require.ErrorContains(t, err, "read failed")
+			assert.NotEmpty(t, received)
 		}
 	})
 
@@ -513,6 +537,22 @@ func TestReasoningFieldRedirect(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("a cross-origin redirect that drops the body is followed", func(t *testing.T) {
+		var method string
+		other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { method = r.Method }))
+		defer other.Close()
+		first := httptest.NewServer(http.RedirectHandler(other.URL+"/v1/chat/completions", http.StatusSeeOther))
+		defer first.Close()
+
+		ctx := ContextWithAssistantReasoning(t.Context(), []string{"thought"})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, first.URL+"/v1/chat/completions", strings.NewReader(chatRequest))
+		require.NoError(t, err)
+		resp, err := WithReasoningField(&http.Client{}, ReasoningField).Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, http.MethodGet, method)
+	})
 
 	t.Run("a redirect loop is stopped", func(t *testing.T) {
 		requests := 0

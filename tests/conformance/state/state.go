@@ -33,6 +33,7 @@ import (
 	"github.com/dapr/components-contrib/contenttype"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/state"
+	"github.com/dapr/components-contrib/state/workflowtest"
 	"github.com/dapr/components-contrib/tests/conformance/utils"
 	"github.com/dapr/kit/config"
 	"github.com/dapr/kit/ptr"
@@ -2004,6 +2005,36 @@ func ConformanceTests(t *testing.T, props map[string]string, statestore state.St
 		t.Run("KeysLike feature not present", func(t *testing.T) {
 			features := statestore.Features()
 			require.False(t, state.FeatureKeysLike.IsPresent(features))
+		})
+	}
+
+	if config.HasOperation("workflowList") {
+		t.Run("WorkflowList feature present", func(t *testing.T) {
+			features := statestore.Features()
+			require.True(t, state.FeatureWorkflowList.IsPresent(features))
+		})
+
+		t.Run("workflow list", func(t *testing.T) {
+			lister, ok := statestore.(workflowtest.Store)
+			require.True(t, ok, "the component does not implement state.WorkflowLister")
+			// A store can need time before it lists: MongoDB builds its
+			// indexes on the first list.
+			// On a timeout, it reports the last error.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				_, err := lister.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: key + "||ready||"})
+				assert.NotErrorIs(c, err, state.ErrWorkflowListNotReady)
+			}, 2*time.Minute, 500*time.Millisecond)
+			workflowtest.Run(t, lister)
+		})
+	} else {
+		t.Run("component does not implement WorkflowLister interface", func(t *testing.T) {
+			_, ok := statestore.(state.WorkflowLister)
+			require.False(t, ok)
+		})
+
+		t.Run("WorkflowList feature not present", func(t *testing.T) {
+			features := statestore.Features()
+			require.False(t, state.FeatureWorkflowList.IsPresent(features))
 		})
 	}
 }

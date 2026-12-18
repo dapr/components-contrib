@@ -100,6 +100,7 @@ func (store *InMemoryStore) Features() []state.Feature {
 		state.FeatureTTL,
 		state.FeatureDeleteWithPrefix,
 		state.FeatureKeysLike,
+		state.FeatureWorkflowList,
 	}
 }
 
@@ -298,8 +299,10 @@ func (store *InMemoryStore) Set(ctx context.Context, req *state.SetRequest) erro
 		return err
 	}
 
+	wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
+
 	// this operation won't fail
-	store.doSet(ctx, req.Key, bt, ttlInSeconds, uuid.New().String())
+	store.doSet(ctx, req.Key, bt, ttlInSeconds, uuid.New().String(), wf)
 	return nil
 }
 
@@ -335,11 +338,16 @@ func doParseTTLInSeconds(metadata map[string]string) (int, error) {
 	return i, nil
 }
 
-func (store *InMemoryStore) doSet(ctx context.Context, key string, data []byte, ttlInSeconds int, etag string) {
+func (store *InMemoryStore) doSet(ctx context.Context, key string, data []byte, ttlInSeconds int, etag string, wf *state.WorkflowAttributes) {
 	el := &inMemStateStoreItem{
 		data: data,
 		etag: &etag,
 		idx:  store.idx,
+		wf:   wf,
+	}
+	// A set without workflow attributes keeps those of a live row.
+	if old := store.items[key]; wf == nil && old != nil && !old.isExpired(store.clock.Now()) {
+		el.wf = old.wf
 	}
 
 	store.idx++
@@ -357,6 +365,7 @@ type innerSetRequest struct {
 	ttl  int
 	data []byte
 	etag string
+	wf   *state.WorkflowAttributes
 }
 
 // Implements state.TransactionalStateOperation
@@ -392,11 +401,13 @@ func (store *InMemoryStore) Multi(ctx context.Context, request *state.Transactio
 			if err != nil {
 				return err
 			}
+			wf := state.ParseWorkflowAttributes(req.Key, req.Metadata)
 			innerSetRequest := &innerSetRequest{
 				req:  req,
 				ttl:  ttlInSeconds,
 				data: bt,
 				etag: uuid.New().String(),
+				wf:   wf,
 			}
 			// replace with innerSetRequest
 			request.Operations[i] = innerSetRequest
@@ -449,7 +460,7 @@ func (store *InMemoryStore) Multi(ctx context.Context, request *state.Transactio
 	for _, o := range request.Operations {
 		switch req := o.(type) {
 		case *innerSetRequest:
-			store.doSet(ctx, req.req.Key, req.data, req.ttl, req.etag)
+			store.doSet(ctx, req.req.Key, req.data, req.ttl, req.etag, req.wf)
 		case state.DeleteRequest:
 			store.doDelete(ctx, req.Key)
 		}
@@ -489,6 +500,8 @@ type inMemStateStoreItem struct {
 	etag   *string
 	expire *time.Time
 	idx    uint64
+	// wf holds the workflow attributes of the row (state.WorkflowLister).
+	wf *state.WorkflowAttributes
 }
 
 func (item *inMemStateStoreItem) isExpired(now time.Time) bool {

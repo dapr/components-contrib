@@ -57,7 +57,7 @@ const (
 	keyMetadataTableName    = "metadataTableName"
 
 	// Update this constant if you add more migrations
-	migrationLevel = "2"
+	migrationLevel = "3"
 )
 
 func TestPostgreSQL(t *testing.T) {
@@ -180,6 +180,96 @@ func TestPostgreSQL(t *testing.T) {
 
 			err = storeObj.Close()
 			require.NoError(t, err, "failed to close component")
+		})
+
+		t.Run("migration from level 2 keeps the state rows", func(t *testing.T) {
+			ctx := t.Context()
+			md := getMd()
+			md.Properties[keyTablePrefix] = "mig2_"
+			md.Properties[keyMetadataTableName] = "mig2_metadata"
+
+			// Bring the tables to level 2: create them at the latest level,
+			// then undo migration 3, which only adds the workflow index table.
+			storeObj := postgresql.NewPostgreSQLStateStore(log).(*postgresql.PostgreSQL)
+			require.NoError(t, storeObj.Init(ctx, md), "failed to init")
+			require.NoError(t, storeObj.Close(), "failed to close component")
+			_, err := dbClient.Exec(ctx, "DROP TABLE mig2_workflow_index")
+			require.NoError(t, err)
+			require.NoError(t, setValueInMetadataTable(ctx, dbClient, "mig2_metadata", "migrations-state-v2-mig2_", "'2'"))
+			for i := range 3 {
+				_, err = dbClient.Exec(ctx, "INSERT INTO mig2_state (key, value) VALUES ($1, $2)", fmt.Sprintf("key%d", i), []byte(fmt.Sprintf("value%d", i)))
+				require.NoError(t, err)
+			}
+
+			type stateRow struct {
+				key   string
+				value []byte
+				etag  string
+			}
+			readRows := func() []stateRow {
+				rows, err := dbClient.Query(ctx, "SELECT key, value, etag::text FROM mig2_state ORDER BY key")
+				require.NoError(t, err)
+				defer rows.Close()
+				var res []stateRow
+				for rows.Next() {
+					var r stateRow
+					require.NoError(t, rows.Scan(&r.key, &r.value, &r.etag))
+					res = append(res, r)
+				}
+				require.NoError(t, rows.Err())
+				return res
+			}
+			before := readRows()
+			require.Len(t, before, 3)
+
+			storeObj = postgresql.NewPostgreSQLStateStore(log).(*postgresql.PostgreSQL)
+			require.NoError(t, storeObj.Init(ctx, md), "failed to init")
+			defer storeObj.Close()
+
+			level, err := getMigrationLevel(dbClient, "mig2_metadata", "mig2_")
+			require.NoError(t, err, "failed to get migration level")
+			assert.Equal(t, migrationLevel, level)
+			assert.Equal(t, before, readRows(), "the migration changed the state rows")
+			require.NoError(t, tableExists(dbClient, "public", "mig2_workflow_index"))
+			n, err := countRowsInTable(ctx, dbClient, "mig2_workflow_index")
+			require.NoError(t, err)
+			assert.Equal(t, 0, n)
+
+			// A save with workflow attributes writes a row of the index
+			// table, and a delete of the state row removes it.
+			scope := "app||dapr.internal.default.app.workflow||"
+			key := scope + "wf1||metadata"
+			require.NoError(t, storeObj.Set(ctx, &state.SetRequest{Key: key, Value: []byte("v"), Metadata: map[string]string{
+				state.WorkflowMetadataScope:     scope,
+				state.WorkflowMetadataStatus:    "1",
+				state.WorkflowMetadataCreatedAt: "2026-01-01T00:00:00Z",
+			}}))
+			n, err = countRowsInTable(ctx, dbClient, "mig2_workflow_index")
+			require.NoError(t, err)
+			assert.Equal(t, 1, n)
+			_, err = dbClient.Exec(ctx, "DELETE FROM mig2_state WHERE key = $1", key)
+			require.NoError(t, err)
+			n, err = countRowsInTable(ctx, dbClient, "mig2_workflow_index")
+			require.NoError(t, err)
+			assert.Equal(t, 0, n)
+
+			// A crash after migration 3 and before its level was recorded
+			// runs it again: it adds no second set of indexes.
+			countIndexes := func() int {
+				var c int
+				require.NoError(t, dbClient.QueryRow(ctx, "SELECT count(*) FROM pg_indexes WHERE tablename = 'mig2_workflow_index'").Scan(&c))
+				return c
+			}
+			indexes := countIndexes()
+			assert.Equal(t, 9, indexes, "the primary key and eight indexes")
+			require.NoError(t, setValueInMetadataTable(ctx, dbClient, "mig2_metadata", "migrations-state-v2-mig2_", "'2'"))
+			again := postgresql.NewPostgreSQLStateStore(log).(*postgresql.PostgreSQL)
+			require.NoError(t, again.Init(ctx, md), "failed to init")
+			require.NoError(t, again.Close())
+			level, err = getMigrationLevel(dbClient, "mig2_metadata", "mig2_")
+			require.NoError(t, err)
+			assert.Equal(t, migrationLevel, level)
+			assert.Equal(t, indexes, countIndexes())
 		})
 
 		t.Run("initialize components concurrently", func(t *testing.T) {

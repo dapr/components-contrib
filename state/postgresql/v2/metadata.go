@@ -28,6 +28,9 @@ type pgTable string
 
 const (
 	pgTableState pgTable = "state"
+	// pgTableWorkflowIndex holds the workflow attributes of the state rows
+	// that have them (state.WorkflowLister).
+	pgTableWorkflowIndex pgTable = "workflow_index"
 )
 
 const (

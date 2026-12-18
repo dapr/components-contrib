@@ -590,3 +590,13 @@ func TestETagWrites(t *testing.T) {
 		assert.Equal(mt, "commitTransaction", mt.GetAllStartedEvents()[1].CommandName)
 	})
 }
+
+// A malformed token is an error even before the indexes exist, and starts no
+// build.
+func TestListWorkflowsInvalidTokenBeforeReady(t *testing.T) {
+	m := NewMongoDB(logger.NewLogger("test")).(*MongoDB)
+	_, err := m.ListWorkflows(t.Context(), &state.ListWorkflowsRequest{Scope: "app||wf||", ContinuationToken: ptr.Of("garbage")})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, state.ErrWorkflowListNotReady)
+	assert.False(t, m.wfIndexStarted)
+}

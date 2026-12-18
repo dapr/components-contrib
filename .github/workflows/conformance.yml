@@ -258,8 +258,14 @@ jobs:
 
     - name: Set IFLYTEK env vars
       if: matrix.require-iflytek-credentials == 'true'
+      env:
+        IFLYTEK_API_KEY: ${{ secrets.COMPONENT_CONVERSATION_IFLYTEK_APIKEY }}
       run: |
-        echo "IFLYTEK_API_KEY=${{ secrets.COMPONENT_CONVERSATION_IFLYTEK_APIKEY }}" >> $GITHUB_ENV
+        if [[ -z "$IFLYTEK_API_KEY" ]]; then
+          echo "::error::Spark conformance requires COMPONENT_CONVERSATION_IFLYTEK_APIKEY"
+          exit 1
+        fi
+        printf 'IFLYTEK_API_KEY=%s\n' "$IFLYTEK_API_KEY" >> "$GITHUB_ENV"
 
     - name: Set AWS env vars
       if: matrix.require-aws-credentials == 'true'

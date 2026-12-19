@@ -364,6 +364,12 @@ const components = {
         conformanceSetup: 'docker-compose.sh valkey9 redis',
         sourcePkg: ['configuration/redis', 'configuration/redis/internal'],
     },
+    'conversation.openrouter': {
+        conformance: true,
+        certification: true,
+        // Read from the Azure Key Vault; the workflows expose it as OPENROUTER_API_KEY.
+        requiredSecrets: ['OpenRouterAPIKey'],
+    },
     'crypto.azure.keyvault': {
         conformance: true,
         requiredSecrets: [

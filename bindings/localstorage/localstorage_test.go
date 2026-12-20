@@ -151,7 +151,7 @@ func TestFromTempTempDirResolution(t *testing.T) {
 	})
 }
 
-func TestMkdirAllInTempDir(t *testing.T) {
+func TestFromTempConfinement(t *testing.T) {
 	base := t.TempDir()
 	tempDir := filepath.Join(base, "tmp")
 	outsideDir := filepath.Join(base, "outside")
@@ -159,25 +159,52 @@ func TestMkdirAllInTempDir(t *testing.T) {
 	require.NoError(t, os.MkdirAll(outsideDir, 0o777))
 	setTempDir(t, tempDir)
 
-	realTempDir, err := filepath.EvalSymlinks(tempDir)
-	require.NoError(t, err)
+	newBinding := func(t *testing.T) *LocalStorage {
+		t.Helper()
+		ls := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+		err := ls.Init(t.Context(), bindings.Metadata{Base: metadata.Base{Properties: map[string]string{"rootPath": filepath.Join("a", "b"), "fromTemp": "true"}}})
+		require.NoError(t, err)
+		return ls
+	}
+	invoke := func(ls *LocalStorage, op bindings.OperationKind) error {
+		_, err := ls.Invoke(t.Context(), &bindings.InvokeRequest{
+			Operation: op,
+			Data:      []byte("data"),
+			Metadata:  map[string]string{"fileName": "file.txt"},
+		})
+		return err
+	}
 
-	t.Run("creates nested directories", func(t *testing.T) {
-		require.NoError(t, mkdirAllInTempDir(filepath.Join(realTempDir, "a", "b")))
+	t.Run("init creates nested directories", func(t *testing.T) {
+		newBinding(t)
 		assert.DirExists(t, filepath.Join(tempDir, "a", "b"))
 	})
 
-	t.Run("rejects a path outside the temp dir", func(t *testing.T) {
-		require.ErrorContains(t, mkdirAllInTempDir(filepath.Join(base, "other")), "must resolve to a path inside the temporary directory")
+	t.Run("create recreates a removed root", func(t *testing.T) {
+		ls := newBinding(t)
+		require.NoError(t, os.RemoveAll(filepath.Join(tempDir, "a")))
+		require.NoError(t, invoke(ls, bindings.CreateOperation))
+		assert.FileExists(t, filepath.Join(tempDir, "a", "b", "file.txt"))
+		require.NoError(t, invoke(ls, bindings.GetOperation))
 	})
 
-	t.Run("does not follow a symlink that escapes the temp dir", func(t *testing.T) {
-		// Simulates a path component replaced by a symlink after rootPath was validated
-		if err := os.Symlink(outsideDir, filepath.Join(tempDir, "swapped")); err != nil {
+	t.Run("operations do not follow a root replaced by a symlink that escapes the temp dir", func(t *testing.T) {
+		ls := newBinding(t)
+
+		// Simulates a path component replaced by a symlink after Init
+		require.NoError(t, os.RemoveAll(filepath.Join(tempDir, "a")))
+		if err := os.Symlink(outsideDir, filepath.Join(tempDir, "a")); err != nil {
 			t.Skipf("unable to create symlink: %v", err)
 		}
-		require.Error(t, mkdirAllInTempDir(filepath.Join(realTempDir, "swapped", "sub")))
-		assert.NoDirExists(t, filepath.Join(outsideDir, "sub"))
+		require.NoError(t, os.MkdirAll(filepath.Join(outsideDir, "b"), 0o777))
+		require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "b", "file.txt"), []byte("outside"), 0o600))
+
+		require.Error(t, invoke(ls, bindings.GetOperation))
+		require.Error(t, invoke(ls, bindings.CreateOperation))
+		require.Error(t, invoke(ls, bindings.DeleteOperation))
+		raw, err := os.ReadFile(filepath.Join(outsideDir, "b", "file.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "outside", string(raw))
 	})
 }
 

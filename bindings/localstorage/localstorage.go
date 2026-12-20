@@ -55,6 +55,11 @@ var disallowedRootPaths = []string{
 type LocalStorage struct {
 	metadata *Metadata
 	logger   logger.Logger
+
+	// Set when fromTemp is enabled: the resolved OS temporary directory, and the path of rootPath relative to it.
+	// Every operation opens the root through the temporary directory, so it stays confined to it.
+	tempDir string
+	tempRel string
 }
 
 // Metadata defines the metadata.
@@ -82,10 +87,17 @@ func (ls *LocalStorage) Init(_ context.Context, metadata bindings.Metadata) erro
 	ls.metadata = m
 
 	if ls.metadata.FromTemp {
-		err = mkdirAllInTempDir(ls.metadata.RootPath)
-	} else {
-		err = os.MkdirAll(ls.metadata.RootPath, 0o777)
+		ls.tempDir, err = resolveTempDir()
+		if err != nil {
+			return fmt.Errorf("failed to parse metadata: %w", err)
+		}
+		ls.tempRel, err = relToTempDir(ls.tempDir, ls.metadata.RootPath)
+		if err != nil {
+			return fmt.Errorf("failed to parse metadata: %w", err)
+		}
 	}
+
+	err = ls.mkdirRoot()
 	if err != nil {
 		return fmt.Errorf("unable to create directory specified by 'rootPath' %s: %w", ls.metadata.RootPath, err)
 	}
@@ -166,30 +178,25 @@ func checkInsideTempDir(rootPath string) error {
 	return err
 }
 
-// mkdirAllInTempDir creates rootPath, which must be inside the OS temporary directory.
-// Directories are created through an os.Root opened on the temporary directory, so that a path component replaced
-// by a symlink after rootPath was validated cannot make the creation happen outside of the temporary directory.
-func mkdirAllInTempDir(rootPath string) error {
-	tempDir, err := resolveTempDir()
-	if err != nil {
-		return err
-	}
-	rel, err := relToTempDir(tempDir, rootPath)
-	if err != nil {
-		return err
+// mkdirRoot creates the root directory if it does not exist.
+// With fromTemp, it is created through an os.Root opened on the temporary directory, so that a path component
+// replaced by a symlink after rootPath was validated cannot make the creation happen outside of the temporary directory.
+func (ls *LocalStorage) mkdirRoot() error {
+	if !ls.metadata.FromTemp {
+		return os.MkdirAll(ls.metadata.RootPath, 0o777)
 	}
 
-	err = os.MkdirAll(tempDir, 0o777)
+	err := os.MkdirAll(ls.tempDir, 0o777)
 	if err != nil {
-		return fmt.Errorf("unable to create the temporary directory %s: %w", tempDir, err)
+		return fmt.Errorf("unable to create the temporary directory %s: %w", ls.tempDir, err)
 	}
-	root, err := os.OpenRoot(tempDir)
+	tempRoot, err := os.OpenRoot(ls.tempDir)
 	if err != nil {
-		return fmt.Errorf("error opening the temporary directory %s: %w", tempDir, err)
+		return fmt.Errorf("error opening the temporary directory %s: %w", ls.tempDir, err)
 	}
-	defer root.Close()
+	defer tempRoot.Close()
 
-	return root.MkdirAll(rel, 0o777)
+	return tempRoot.MkdirAll(ls.tempRel, 0o777)
 }
 
 func validateRootPath(rootPath string) (string, error) {
@@ -270,7 +277,7 @@ func (ls *LocalStorage) create(filename string, req *bindings.InvokeRequest) (*b
 	absPath, relPath := resolvePath(ls.metadata.RootPath, filename)
 
 	// The root directory may have been removed since Init.
-	err = os.MkdirAll(ls.metadata.RootPath, 0o777)
+	err = ls.mkdirRoot()
 	if err != nil {
 		return nil, fmt.Errorf("error creating directory %s: %w", ls.metadata.RootPath, err)
 	}
@@ -324,7 +331,7 @@ func (ls *LocalStorage) create(filename string, req *bindings.InvokeRequest) (*b
 func (ls *LocalStorage) get(filename string, req *bindings.InvokeRequest) (*bindings.InvokeResponse, error) {
 	absPath, relPath := resolvePath(ls.metadata.RootPath, filename)
 
-	root, err := os.OpenRoot(ls.metadata.RootPath)
+	root, err := ls.openRootDir()
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("file not found: %s", absPath)
@@ -426,8 +433,11 @@ func (ls *LocalStorage) list(filename string, req *bindings.InvokeRequest) (*bin
 // hold at Init: if rootPath itself is later replaced by a symlink, operations
 // follow it. os.Root only keeps names below the opened directory from
 // resolving outside it.
+//
+// With fromTemp, the root is opened through the temporary directory instead,
+// so operations fail rather than follow a replacement that leads outside of it.
 func (ls *LocalStorage) openRoot() (*os.Root, error) {
-	root, err := os.OpenRoot(ls.metadata.RootPath)
+	root, err := ls.openRootDir()
 	if err != nil {
 		return nil, fmt.Errorf("error opening directory %s: %w", ls.metadata.RootPath, err)
 	}
@@ -436,6 +446,19 @@ func (ls *LocalStorage) openRoot() (*os.Root, error) {
 
 // checkRegularFile returns an error if f is not a regular file, such as a
 // directory, a FIFO or a device, which os.Root does not prevent opening.
+func (ls *LocalStorage) openRootDir() (*os.Root, error) {
+	if !ls.metadata.FromTemp {
+		return os.OpenRoot(ls.metadata.RootPath)
+	}
+
+	tempRoot, err := os.OpenRoot(ls.tempDir)
+	if err != nil {
+		return nil, err
+	}
+	defer tempRoot.Close()
+	return tempRoot.OpenRoot(ls.tempRel)
+}
+
 func checkRegularFile(f *os.File, absPath string) error {
 	fi, err := f.Stat()
 	if err != nil {

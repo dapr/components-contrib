@@ -17,9 +17,19 @@ binding:
 metadata:
   - name: rootPath
     required: true
-    description: "The root directory path"
+    description: |
+      The root directory path.
+      If "fromTemp" is true, this must be a relative path, which is resolved inside the OS temporary directory.
     example: "/tmp/dapr"
   - name: fileName
     required: true
     description: "The file name to write"
     example: "data.txt"
+  - name: fromTemp
+    type: bool
+    required: false
+    default: "false"
+    description: |
+      If true, "rootPath" is resolved relative to the OS temporary directory (as returned by Go's os.TempDir()), for example "/tmp" on Linux and "%TEMP%" on Windows.
+      This allows the same component configuration to work across operating systems.
+    example: "true"

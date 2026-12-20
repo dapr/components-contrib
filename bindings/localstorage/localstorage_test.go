@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/components-contrib/bindings"
+	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/kit/logger"
 )
 
@@ -39,6 +40,56 @@ func TestParseMetadata(t *testing.T) {
 	meta, err := localStorage.parseMetadata(m)
 	require.NoError(t, err)
 	assert.Equal(t, path, meta.RootPath)
+}
+
+func TestParseMetadataFromTemp(t *testing.T) {
+	// Resolve symlinks in the temp dir (e.g. /var -> /private/var on macOS), as validateRootPath does
+	tempDir, err := filepath.EvalSymlinks(os.TempDir())
+	require.NoError(t, err)
+
+	absPath := "/files"
+	if runtime.GOOS == "windows" {
+		absPath = "C:\\files"
+	}
+
+	tests := []struct {
+		name     string
+		props    map[string]string
+		wantRes  string
+		wantErr  string
+		fromTemp bool
+	}{
+		{name: "fromTemp false keeps rootPath", props: map[string]string{"rootPath": absPath, "fromTemp": "false"}, wantRes: absPath},
+		{name: "relative path", props: map[string]string{"rootPath": "dapr", "fromTemp": "true"}, wantRes: filepath.Join(tempDir, "dapr"), fromTemp: true},
+		{name: "nested relative path", props: map[string]string{"rootPath": filepath.Join("dapr", "app"), "fromTemp": "true"}, wantRes: filepath.Join(tempDir, "dapr", "app"), fromTemp: true},
+		{name: "empty rootPath", props: map[string]string{"rootPath": "", "fromTemp": "true"}, wantErr: "must not be empty"},
+		{name: "missing rootPath", props: map[string]string{"fromTemp": "true"}, wantErr: "must not be empty"},
+		{name: "absolute rootPath", props: map[string]string{"rootPath": absPath, "fromTemp": "true"}, wantErr: "must be a relative path"},
+		{name: "rootPath escaping temp dir", props: map[string]string{"rootPath": filepath.Join("..", "dapr"), "fromTemp": "true"}, wantErr: "must be a relative path"},
+		{name: "rootPath escaping temp dir after cleaning", props: map[string]string{"rootPath": filepath.Join("dapr", "..", "..", "dapr"), "fromTemp": "true"}, wantErr: "must be a relative path"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			localStorage := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+			meta, err := localStorage.parseMetadata(bindings.Metadata{Base: metadata.Base{Properties: tt.props}})
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantRes, meta.RootPath)
+			assert.Equal(t, tt.fromTemp, meta.FromTemp)
+		})
+	}
+}
+
+func TestGetComponentMetadata(t *testing.T) {
+	localStorage := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+	md := localStorage.GetComponentMetadata()
+	assert.Contains(t, md, "rootPath")
+	assert.Contains(t, md, "fromTemp")
 }
 
 func TestValidateRootPath(t *testing.T) {

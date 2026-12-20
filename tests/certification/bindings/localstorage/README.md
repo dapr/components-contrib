@@ -9,3 +9,4 @@ This project aims to test the LocalStorage component under various conditions.
   - get error when file not exists
   - delete file success
   - list files
+  - create and get file with `fromTemp` enabled (rootPath resolved inside the OS temporary directory)

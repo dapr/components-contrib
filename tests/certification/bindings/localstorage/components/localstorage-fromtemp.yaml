@@ -1,0 +1,13 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: localstorage-binding-fromtemp
+  namespace: default
+spec:
+  type: bindings.localstorage
+  version: v1
+  metadata:
+  - name: rootPath
+    value: dapr-cert-test/bindings.localstorage.fromtemp
+  - name: fromTemp
+    value: "true"

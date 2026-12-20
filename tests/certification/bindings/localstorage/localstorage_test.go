@@ -15,6 +15,7 @@ package localstorage_test
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -39,10 +40,14 @@ const (
 	dir         = "/tmp/dapr-cert-test/bindings.localstorage"
 	fileName    = "test.txt"
 	fileData    = "test data"
+
+	// Binding configured with fromTemp=true and a rootPath relative to the OS temporary directory
+	fromTempBindingName = "localstorage-binding-fromtemp"
+	fromTempRootPath    = "dapr-cert-test/bindings.localstorage.fromtemp"
 )
 
 func TestLocalStorage(t *testing.T) {
-	invokeCreateWithConfig := func(ctx flow.Context, config map[string]string) error {
+	invokeCreateWithBinding := func(ctx flow.Context, name string, config map[string]string) error {
 		client, clientErr := daprsdk.NewClientWithPort(strconv.Itoa(runtime.DefaultDaprAPIGRPCPort))
 		if clientErr != nil {
 			panic(clientErr)
@@ -50,7 +55,7 @@ func TestLocalStorage(t *testing.T) {
 		defer client.Close()
 
 		invokeRequest := &daprsdk.InvokeBindingRequest{
-			Name:      bindingName,
+			Name:      name,
 			Operation: string(bindings.CreateOperation),
 			Data:      []byte(fileData),
 			Metadata:  config,
@@ -59,7 +64,11 @@ func TestLocalStorage(t *testing.T) {
 		return client.InvokeOutputBinding(ctx, invokeRequest)
 	}
 
-	invokeGetWithConfig := func(ctx flow.Context, config map[string]string) ([]byte, error) {
+	invokeCreateWithConfig := func(ctx flow.Context, config map[string]string) error {
+		return invokeCreateWithBinding(ctx, bindingName, config)
+	}
+
+	invokeGetWithBinding := func(ctx flow.Context, name string, config map[string]string) ([]byte, error) {
 		client, clientErr := daprsdk.NewClientWithPort(strconv.Itoa(runtime.DefaultDaprAPIGRPCPort))
 		if clientErr != nil {
 			panic(clientErr)
@@ -67,7 +76,7 @@ func TestLocalStorage(t *testing.T) {
 		defer client.Close()
 
 		invokeRequest := &daprsdk.InvokeBindingRequest{
-			Name:      bindingName,
+			Name:      name,
 			Operation: string(bindings.GetOperation),
 			Metadata:  config,
 		}
@@ -77,6 +86,10 @@ func TestLocalStorage(t *testing.T) {
 			return nil, err
 		}
 		return rsp.Data, err
+	}
+
+	invokeGetWithConfig := func(ctx flow.Context, config map[string]string) ([]byte, error) {
+		return invokeGetWithBinding(ctx, bindingName, config)
 	}
 
 	invokeDeleteWithConfig := func(ctx flow.Context, config map[string]string) error {
@@ -174,6 +187,25 @@ func TestLocalStorage(t *testing.T) {
 		return clear()
 	}
 
+	testInvokeCreateFromTemp := func(ctx flow.Context) error {
+		// sleep to avoid metadata request rate limit before initializing new client
+		flow.Sleep(3 * time.Second)
+
+		err := invokeCreateWithBinding(ctx, fromTempBindingName, map[string]string{"fileName": fileName})
+		require.NoError(t, err)
+
+		// The file must have been written inside the OS temporary directory
+		raw, err := os.ReadFile(filepath.Join(os.TempDir(), fromTempRootPath, fileName))
+		require.NoError(t, err)
+		assert.Equal(t, fileData, string(raw))
+
+		raw, err = invokeGetWithBinding(ctx, fromTempBindingName, map[string]string{"fileName": fileName})
+		require.NoError(t, err)
+		assert.Equal(t, fileData, string(raw))
+
+		return os.RemoveAll(filepath.Join(os.TempDir(), fromTempRootPath))
+	}
+
 	flow.New(t, "test local storage operations").
 		Step(sidecar.Run(sidecarName,
 			append(componentRuntimeOptions(),
@@ -187,6 +219,7 @@ func TestLocalStorage(t *testing.T) {
 		Step("get error when file not exists", testInvokeGetFileNotExists).
 		Step("delete file success", testInvokeDeleteFile).
 		Step("list files", testInvokeListFiles).
+		Step("create and get file with fromTemp", testInvokeCreateFromTemp).
 		Run()
 }
 

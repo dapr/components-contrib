@@ -59,7 +59,9 @@ type LocalStorage struct {
 
 // Metadata defines the metadata.
 type Metadata struct {
-	RootPath string `json:"rootPath"`
+	RootPath string `json:"rootPath" mapstructure:"rootPath"`
+	// If true, rootPath is resolved relative to the OS temporary directory (as returned by os.TempDir()).
+	FromTemp bool `json:"fromTemp" mapstructure:"fromTemp"`
 }
 
 type createResponse struct {
@@ -94,12 +96,32 @@ func (ls *LocalStorage) parseMetadata(meta bindings.Metadata) (*Metadata, error)
 		return nil, err
 	}
 
+	if m.FromTemp {
+		m.RootPath, err = resolveFromTemp(m.RootPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	m.RootPath, err = validateRootPath(m.RootPath)
 	if err != nil {
 		return nil, err
 	}
 
 	return &m, nil
+}
+
+// resolveFromTemp resolves rootPath relative to the OS temporary directory.
+// rootPath must be a non-empty relative path that stays inside the temporary directory.
+func resolveFromTemp(rootPath string) (string, error) {
+	if rootPath == "" {
+		return "", errors.New("property rootPath must not be empty")
+	}
+	// filepath.IsLocal rejects absolute paths, paths that escape the base directory (e.g. "../foo"), and reserved names on Windows
+	if !filepath.IsLocal(rootPath) {
+		return "", errors.New("property rootPath must be a relative path inside the temporary directory when fromTemp is true")
+	}
+	return filepath.Join(os.TempDir(), rootPath), nil
 }
 
 func validateRootPath(rootPath string) (string, error) {

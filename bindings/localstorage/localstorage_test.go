@@ -92,9 +92,7 @@ func TestParseMetadataFromTempSymlink(t *testing.T) {
 	outsideDir := filepath.Join(base, "outside")
 	require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "inside"), 0o777))
 	require.NoError(t, os.MkdirAll(outsideDir, 0o777))
-	t.Setenv("TMPDIR", tempDir) // Unix
-	t.Setenv("TMP", tempDir)    // Windows
-	t.Setenv("TEMP", tempDir)   // Windows
+	setTempDir(t, tempDir)
 
 	// Symlinks require extra privileges on Windows
 	if err := os.Symlink(outsideDir, filepath.Join(tempDir, "escape")); err != nil {
@@ -125,6 +123,69 @@ func TestParseMetadataFromTempSymlink(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, filepath.Join(realTempDir, "inside"), meta.RootPath)
 	})
+}
+
+func TestFromTempTempDirResolution(t *testing.T) {
+	t.Run("temp dir that does not exist yet", func(t *testing.T) {
+		tempDir := filepath.Join(t.TempDir(), "does", "not", "exist")
+		setTempDir(t, tempDir)
+
+		ls := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+		err := ls.Init(t.Context(), bindings.Metadata{Base: metadata.Base{Properties: map[string]string{"rootPath": "dapr", "fromTemp": "true"}}})
+		require.NoError(t, err)
+		assert.DirExists(t, filepath.Join(tempDir, "dapr"))
+	})
+
+	t.Run("relative temp dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("os.TempDir always returns an absolute path on Windows")
+		}
+		cwd := t.TempDir()
+		t.Chdir(cwd)
+		setTempDir(t, "tmp")
+
+		ls := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+		err := ls.Init(t.Context(), bindings.Metadata{Base: metadata.Base{Properties: map[string]string{"rootPath": "dapr", "fromTemp": "true"}}})
+		require.NoError(t, err)
+		assert.DirExists(t, filepath.Join(cwd, "tmp", "dapr"))
+	})
+}
+
+func TestMkdirAllInTempDir(t *testing.T) {
+	base := t.TempDir()
+	tempDir := filepath.Join(base, "tmp")
+	outsideDir := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(tempDir, 0o777))
+	require.NoError(t, os.MkdirAll(outsideDir, 0o777))
+	setTempDir(t, tempDir)
+
+	realTempDir, err := filepath.EvalSymlinks(tempDir)
+	require.NoError(t, err)
+
+	t.Run("creates nested directories", func(t *testing.T) {
+		require.NoError(t, mkdirAllInTempDir(filepath.Join(realTempDir, "a", "b")))
+		assert.DirExists(t, filepath.Join(tempDir, "a", "b"))
+	})
+
+	t.Run("rejects a path outside the temp dir", func(t *testing.T) {
+		require.ErrorContains(t, mkdirAllInTempDir(filepath.Join(base, "other")), "must resolve to a path inside the temporary directory")
+	})
+
+	t.Run("does not follow a symlink that escapes the temp dir", func(t *testing.T) {
+		// Simulates a path component replaced by a symlink after rootPath was validated
+		if err := os.Symlink(outsideDir, filepath.Join(tempDir, "swapped")); err != nil {
+			t.Skipf("unable to create symlink: %v", err)
+		}
+		require.Error(t, mkdirAllInTempDir(filepath.Join(realTempDir, "swapped", "sub")))
+		assert.NoDirExists(t, filepath.Join(outsideDir, "sub"))
+	})
+}
+
+// setTempDir makes os.TempDir return dir for the duration of the test.
+func setTempDir(t *testing.T, dir string) {
+	t.Setenv("TMPDIR", dir) // Unix
+	t.Setenv("TMP", dir)    // Windows
+	t.Setenv("TEMP", dir)   // Windows
 }
 
 func TestGetComponentMetadata(t *testing.T) {

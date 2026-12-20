@@ -81,7 +81,11 @@ func (ls *LocalStorage) Init(_ context.Context, metadata bindings.Metadata) erro
 	}
 	ls.metadata = m
 
-	err = os.MkdirAll(ls.metadata.RootPath, 0o777)
+	if ls.metadata.FromTemp {
+		err = mkdirAllInTempDir(ls.metadata.RootPath)
+	} else {
+		err = os.MkdirAll(ls.metadata.RootPath, 0o777)
+	}
 	if err != nil {
 		return fmt.Errorf("unable to create directory specified by 'rootPath' %s: %w", ls.metadata.RootPath, err)
 	}
@@ -132,18 +136,60 @@ func resolveFromTemp(rootPath string) (string, error) {
 	return filepath.Join(os.TempDir(), rootPath), nil
 }
 
-// checkInsideTempDir returns an error if rootPath, which must already have its symlinks resolved, is not inside the OS temporary directory.
-func checkInsideTempDir(rootPath string) error {
-	// Resolve symlinks in the temporary directory too, as some platforms use a symlinked temporary directory (e.g. /var -> /private/var on macOS)
-	tempDir, err := filepath.EvalSymlinks(os.TempDir())
+// resolveTempDir returns the OS temporary directory as an absolute path, with symlinks resolved.
+// Some platforms use a symlinked temporary directory (e.g. /var -> /private/var on macOS), the directory may be relative (e.g. TMPDIR=tmp), and it may not exist yet.
+func resolveTempDir() (string, error) {
+	tempDir, err := validateRootPath(os.TempDir())
 	if err != nil {
-		return fmt.Errorf("failed to resolve the temporary directory: %w", err)
+		return "", fmt.Errorf("failed to resolve the temporary directory: %w", err)
 	}
+	return tempDir, nil
+}
+
+// relToTempDir returns the path of rootPath, which must already have its symlinks resolved, relative to the resolved temporary directory tempDir.
+// It returns an error if rootPath is not inside tempDir.
+func relToTempDir(tempDir string, rootPath string) (string, error) {
 	rel, err := filepath.Rel(tempDir, rootPath)
 	if err != nil || !filepath.IsLocal(rel) {
-		return errors.New("property rootPath must resolve to a path inside the temporary directory when fromTemp is true")
+		return "", errors.New("property rootPath must resolve to a path inside the temporary directory when fromTemp is true")
 	}
-	return nil
+	return rel, nil
+}
+
+// checkInsideTempDir returns an error if rootPath, which must already have its symlinks resolved, is not inside the OS temporary directory.
+func checkInsideTempDir(rootPath string) error {
+	tempDir, err := resolveTempDir()
+	if err != nil {
+		return err
+	}
+	_, err = relToTempDir(tempDir, rootPath)
+	return err
+}
+
+// mkdirAllInTempDir creates rootPath, which must be inside the OS temporary directory.
+// Directories are created through an os.Root opened on the temporary directory, so that a path component replaced
+// by a symlink after rootPath was validated cannot make the creation happen outside of the temporary directory.
+func mkdirAllInTempDir(rootPath string) error {
+	tempDir, err := resolveTempDir()
+	if err != nil {
+		return err
+	}
+	rel, err := relToTempDir(tempDir, rootPath)
+	if err != nil {
+		return err
+	}
+
+	err = os.MkdirAll(tempDir, 0o777)
+	if err != nil {
+		return fmt.Errorf("unable to create the temporary directory %s: %w", tempDir, err)
+	}
+	root, err := os.OpenRoot(tempDir)
+	if err != nil {
+		return fmt.Errorf("error opening the temporary directory %s: %w", tempDir, err)
+	}
+	defer root.Close()
+
+	return root.MkdirAll(rel, 0o777)
 }
 
 func validateRootPath(rootPath string) (string, error) {

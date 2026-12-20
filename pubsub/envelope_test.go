@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	format "github.com/cloudevents/sdk-go/binding/format/protobuf/v2"
@@ -167,6 +168,31 @@ func TestCreateCloudEventsEnvelopeDefaults(t *testing.T) {
 			"mypubsub", "", []byte("data"), "1", "key=value")
 		assert.Equal(t, "key=value", envelope[TraceStateField])
 	})
+}
+
+func TestApplyMetadataExpirationPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		ttl      time.Duration
+	}{
+		{"whole seconds", map[string]string{"ttlInSeconds": "1"}, time.Second},
+		{"subsecond duration", map[string]string{"ttl": "200ms"}, 200 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Publish between second boundaries so truncation would shorten the TTL.
+				time.Sleep(100 * time.Millisecond)
+				envelope := map[string]interface{}{}
+				ApplyMetadata(envelope, nil, tc.metadata)
+
+				time.Sleep(tc.ttl - time.Nanosecond)
+				assert.False(t, HasExpired(envelope))
+				time.Sleep(2 * time.Nanosecond)
+				assert.True(t, HasExpired(envelope))
+			})
+		})
+	}
 }
 
 func TestCreateCloudEventsEnvelopeExpiration(t *testing.T) {

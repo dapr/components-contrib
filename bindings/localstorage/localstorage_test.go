@@ -85,6 +85,48 @@ func TestParseMetadataFromTemp(t *testing.T) {
 	}
 }
 
+func TestParseMetadataFromTempSymlink(t *testing.T) {
+	// Use a custom temporary directory so the test controls what is inside it
+	base := t.TempDir()
+	tempDir := filepath.Join(base, "tmp")
+	outsideDir := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "inside"), 0o777))
+	require.NoError(t, os.MkdirAll(outsideDir, 0o777))
+	t.Setenv("TMPDIR", tempDir) // Unix
+	t.Setenv("TMP", tempDir)    // Windows
+	t.Setenv("TEMP", tempDir)   // Windows
+
+	// Symlinks require extra privileges on Windows
+	if err := os.Symlink(outsideDir, filepath.Join(tempDir, "escape")); err != nil {
+		t.Skipf("unable to create symlink: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(tempDir, "inside"), filepath.Join(tempDir, "internal")))
+
+	realTempDir, err := filepath.EvalSymlinks(tempDir)
+	require.NoError(t, err)
+
+	localStorage := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
+	parse := func(rootPath string) (*Metadata, error) {
+		return localStorage.parseMetadata(bindings.Metadata{Base: metadata.Base{Properties: map[string]string{"rootPath": rootPath, "fromTemp": "true"}}})
+	}
+
+	t.Run("symlink pointing outside the temp dir is rejected", func(t *testing.T) {
+		_, err := parse("escape")
+		require.ErrorContains(t, err, "must resolve to a path inside the temporary directory")
+	})
+
+	t.Run("subfolder of symlink pointing outside the temp dir is rejected", func(t *testing.T) {
+		_, err := parse(filepath.Join("escape", "sub"))
+		require.ErrorContains(t, err, "must resolve to a path inside the temporary directory")
+	})
+
+	t.Run("symlink pointing inside the temp dir is allowed", func(t *testing.T) {
+		meta, err := parse("internal")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(realTempDir, "inside"), meta.RootPath)
+	})
+}
+
 func TestGetComponentMetadata(t *testing.T) {
 	localStorage := NewLocalStorage(logger.NewLogger("test")).(*LocalStorage)
 	md := localStorage.GetComponentMetadata()

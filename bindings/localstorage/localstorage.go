@@ -108,6 +108,14 @@ func (ls *LocalStorage) parseMetadata(meta bindings.Metadata) (*Metadata, error)
 		return nil, err
 	}
 
+	// validateRootPath resolves symlinks, so check again that the resolved path is still inside the temporary directory
+	if m.FromTemp {
+		err = checkInsideTempDir(m.RootPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &m, nil
 }
 
@@ -122,6 +130,20 @@ func resolveFromTemp(rootPath string) (string, error) {
 		return "", errors.New("property rootPath must be a relative path inside the temporary directory when fromTemp is true")
 	}
 	return filepath.Join(os.TempDir(), rootPath), nil
+}
+
+// checkInsideTempDir returns an error if rootPath, which must already have its symlinks resolved, is not inside the OS temporary directory.
+func checkInsideTempDir(rootPath string) error {
+	// Resolve symlinks in the temporary directory too, as some platforms use a symlinked temporary directory (e.g. /var -> /private/var on macOS)
+	tempDir, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		return fmt.Errorf("failed to resolve the temporary directory: %w", err)
+	}
+	rel, err := filepath.Rel(tempDir, rootPath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return errors.New("property rootPath must resolve to a path inside the temporary directory when fromTemp is true")
+	}
+	return nil
 }
 
 func validateRootPath(rootPath string) (string, error) {

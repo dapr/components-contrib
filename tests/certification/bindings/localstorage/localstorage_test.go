@@ -189,7 +189,7 @@ func TestLocalStorage(t *testing.T) {
 
 	testInvokeCreateFromTemp := func(ctx flow.Context) error {
 		// sleep to avoid metadata request rate limit before initializing new client
-		flow.Sleep(3 * time.Second)
+		time.Sleep(3 * time.Second)
 
 		err := invokeCreateWithBinding(ctx, fromTempBindingName, map[string]string{"fileName": fileName})
 		require.NoError(t, err)

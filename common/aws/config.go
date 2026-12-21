@@ -2,7 +2,6 @@ package aws
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -14,7 +13,7 @@ type ConfigOption func(*ConfigOptions)
 
 type ConfigOptions struct {
 	CredentialProvider aws.CredentialsProvider
-	HTTPClient         *http.Client
+	HTTPClient         aws.HTTPClient
 }
 
 // WithCredentialProvider allows for passing a custom credential provider,
@@ -25,7 +24,7 @@ func WithCredentialProvider(provider aws.CredentialsProvider) func(*ConfigOption
 	}
 }
 
-func WithHTTPClient(client *http.Client) func(*ConfigOptions) {
+func WithHTTPClient(client aws.HTTPClient) func(*ConfigOptions) {
 	return func(opts *ConfigOptions) {
 		opts.HTTPClient = client
 	}

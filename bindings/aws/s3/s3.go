@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -195,21 +196,21 @@ func (s *AWSS3) Init(ctx context.Context, metadata bindings.Metadata) error {
 	return nil
 }
 
-func newS3HTTPClient(insecureSSL bool) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ForceAttemptHTTP2 = true
-	transport.HTTP2 = &http.HTTP2Config{
-		SendPingTimeout: defaultHTTP2SendPingTimeout,
-		PingTimeout:     defaultHTTP2PingTimeout,
-	}
-	if insecureSSL {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{} //nolint:gosec
+func newS3HTTPClient(insecureSSL bool) *awshttp.BuildableClient {
+	return awshttp.NewBuildableClient().WithTransportOptions(func(transport *http.Transport) {
+		transport.ForceAttemptHTTP2 = true
+		transport.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: defaultHTTP2SendPingTimeout,
+			PingTimeout:     defaultHTTP2PingTimeout,
 		}
-		//nolint:gosec
-		transport.TLSClientConfig.InsecureSkipVerify = true
-	}
-	return &http.Client{Transport: transport}
+		if insecureSSL {
+			if transport.TLSClientConfig == nil {
+				transport.TLSClientConfig = &tls.Config{} //nolint:gosec
+			}
+			//nolint:gosec
+			transport.TLSClientConfig.InsecureSkipVerify = true
+		}
+	})
 }
 
 func (s *AWSS3) Close() error {

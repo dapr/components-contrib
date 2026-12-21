@@ -207,7 +207,7 @@ type MetadataMap map[string]MetadataField
 // This is used to generate metadata documentation for components.
 func GetMetadataInfoFromStructType(t reflect.Type, metadataMap *MetadataMap, componentType ComponentType) error {
 	// Return if not struct or pointer to struct.
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {

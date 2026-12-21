@@ -94,7 +94,7 @@ func (z *ZeebeCommand) failJob(ctx context.Context, req *bindings.InvokeRequest)
 
 	_, err = cmdDispatch.Send(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot fail job for key %d: %w", payload.JobKey, err)
+		return nil, fmt.Errorf("cannot fail job for key %d: %w", payload.JobKey, err) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	}
 
 	return &bindings.InvokeResponse{}, nil

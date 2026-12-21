@@ -1542,6 +1542,9 @@ func TestHTTP2HealthCheckRecoversFromSilentDeadConnection(t *testing.T) {
 		assert.Equal(t, "HTTP/2.0", resp.Proto)
 		require.NoError(t, resp.Body.Close())
 		require.NotNil(t, firstConn)
+		t.Cleanup(func() {
+			_ = firstConn.Close()
+		})
 
 		// Silently drop all packets on the first HTTP/2 connection without sending FIN or RST.
 		firstConn.dropped.Store(true)
@@ -1594,6 +1597,9 @@ func TestHTTP2HealthCheckRecoversFromSilentDeadConnection(t *testing.T) {
 		assert.Equal(t, "HTTP/2.0", resp.Proto)
 		require.NoError(t, resp.Body.Close())
 		require.NotNil(t, firstConn)
+		t.Cleanup(func() {
+			_ = firstConn.Close()
+		})
 
 		firstConn.dropped.Store(true)
 

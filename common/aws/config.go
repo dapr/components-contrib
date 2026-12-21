@@ -2,6 +2,7 @@ package aws
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -60,7 +61,7 @@ func NewConfig(ctx context.Context, authOptions auth.Options, opts ...ConfigOpti
 		)
 	}
 
-	if options.HTTPClient != nil {
+	if !isNilHTTPClient(options.HTTPClient) {
 		configLoadOptions = append(
 			configLoadOptions,
 			config.WithHTTPClient(options.HTTPClient),
@@ -85,4 +86,12 @@ func NewConfig(ctx context.Context, authOptions auth.Options, opts ...ConfigOpti
 		// else use the sdk default external config if possible
 	}
 	return config.LoadDefaultConfig(ctx, configLoadOptions...)
+}
+
+func isNilHTTPClient(client aws.HTTPClient) bool {
+	if client == nil {
+		return true
+	}
+	v := reflect.ValueOf(client)
+	return v.Kind() == reflect.Ptr && v.IsNil()
 }

@@ -125,8 +125,14 @@ func (a *LLM) Converse(ctx context.Context, r *conversation.Request) (res *conve
 	var messages []llms.MessageContent
 	if r.Message != nil {
 		// langchaingo has no field for reasoning sent back on an assistant
-		// message, so it is dropped here rather than failing the call.
-		messages, _ = SplitReasoning(*r.Message)
+		// message, so it is taken out here and passed on in the context. A
+		// component whose client is built with conversation.WithReasoningField
+		// writes it into the request; any other drops it.
+		var reasoning map[int]string
+		messages, reasoning = SplitReasoning(*r.Message)
+		if perAssistant := assistantReasoning(messages, reasoning); perAssistant != nil {
+			ctx = conversation.ContextWithAssistantReasoning(ctx, perAssistant)
+		}
 	}
 
 	resp, err := a.GenerateContent(ctx, messages, opts...)

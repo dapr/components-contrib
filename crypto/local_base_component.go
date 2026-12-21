@@ -17,10 +17,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
 	internals "github.com/dapr/kit/crypto"
 )
@@ -41,6 +42,17 @@ var (
 type LocalCryptoBaseComponent struct {
 	// RetrieveKeyFn is the function used to retrieve a key, and must be passed by concrete implementations
 	RetrieveKeyFn func(parentCtx context.Context, key string) (jwk.Key, error)
+	// SupportsKEM enables the post-quantum hybrid KEM algorithms.
+	// Only components that load keys with kit's ParseKey can set it, because KEM keys have no standard JWK form yet.
+	SupportsKEM bool
+}
+
+// checkAlgorithm returns an error if the algorithm is one this component does not offer.
+func (k LocalCryptoBaseComponent) checkAlgorithm(algorithm string) error {
+	if !k.SupportsKEM && internals.IsKEMAlgorithm(algorithm) {
+		return fmt.Errorf("algorithm '%s' is not supported by this component", algorithm)
+	}
+	return nil
 }
 
 func (k LocalCryptoBaseComponent) GetKey(parentCtx context.Context, key string) (pubKey jwk.Key, err error) {
@@ -50,7 +62,7 @@ func (k LocalCryptoBaseComponent) GetKey(parentCtx context.Context, key string) 
 	}
 
 	// We can only return public keys
-	if jwkObj.KeyType() == jwa.OctetSeq {
+	if jwkObj.KeyType() == jwa.OctetSeq() {
 		// If the key exists but it's not of the right kind, return a not-found error
 		return nil, ErrKeyNotFound
 	}
@@ -62,6 +74,10 @@ func (k LocalCryptoBaseComponent) GetKey(parentCtx context.Context, key string) 
 }
 
 func (k LocalCryptoBaseComponent) Encrypt(parentCtx context.Context, plaintext []byte, algorithm string, keyName string, nonce []byte, associatedData []byte) (ciphertext []byte, tag []byte, err error) {
+	if err = k.checkAlgorithm(algorithm); err != nil {
+		return nil, nil, err
+	}
+
 	// Retrieve the key
 	key, err := k.RetrieveKeyFn(parentCtx, keyName)
 	if err != nil {
@@ -85,6 +101,10 @@ func (k LocalCryptoBaseComponent) Encrypt(parentCtx context.Context, plaintext [
 }
 
 func (k LocalCryptoBaseComponent) Decrypt(parentCtx context.Context, ciphertext []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintext []byte, err error) {
+	if err = k.checkAlgorithm(algorithm); err != nil {
+		return nil, err
+	}
+
 	// Retrieve the key
 	key, err := k.RetrieveKeyFn(parentCtx, keyName)
 	if err != nil {
@@ -108,6 +128,10 @@ func (k LocalCryptoBaseComponent) Decrypt(parentCtx context.Context, ciphertext 
 }
 
 func (k LocalCryptoBaseComponent) WrapKey(parentCtx context.Context, plaintextKey jwk.Key, algorithm string, keyName string, nonce []byte, associatedData []byte) (wrappedKey []byte, tag []byte, err error) {
+	if err = k.checkAlgorithm(algorithm); err != nil {
+		return nil, nil, err
+	}
+
 	// Serialize the plaintextKey
 	plaintext, err := internals.SerializeKey(plaintextKey)
 	if err != nil {
@@ -137,6 +161,10 @@ func (k LocalCryptoBaseComponent) WrapKey(parentCtx context.Context, plaintextKe
 }
 
 func (k LocalCryptoBaseComponent) UnwrapKey(parentCtx context.Context, wrappedKey []byte, algorithm string, keyName string, nonce []byte, tag []byte, associatedData []byte) (plaintextKey jwk.Key, err error) {
+	if err = k.checkAlgorithm(algorithm); err != nil {
+		return nil, err
+	}
+
 	// Retrieve the key encryption key
 	kek, err := k.RetrieveKeyFn(parentCtx, keyName)
 	if err != nil {
@@ -158,7 +186,7 @@ func (k LocalCryptoBaseComponent) UnwrapKey(parentCtx context.Context, wrappedKe
 	}
 
 	// We allow wrapping/unwrapping only symmetric keys, so no need to try and decode an ASN.1 DER-encoded sequence
-	plaintextKey, err = jwk.FromRaw(plaintext)
+	plaintextKey, err = jwk.Import(plaintext)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JWK from raw key: %w", err)
 	}
@@ -214,6 +242,9 @@ func (k LocalCryptoBaseComponent) Verify(parentCtx context.Context, digest []byt
 
 func (k LocalCryptoBaseComponent) SupportedEncryptionAlgorithms() []string {
 	supportedAlgsOnce.Do(populateSupportedAlgs)
+	if k.SupportsKEM {
+		return slices.Concat(supportedEncryptionAlgorithms, internals.SupportedKEMAlgorithms())
+	}
 	return supportedEncryptionAlgorithms
 }
 

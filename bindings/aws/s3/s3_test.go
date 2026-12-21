@@ -14,16 +14,20 @@ limitations under the License.
 package s3
 
 import (
+	"context"
 	b64 "encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -1378,4 +1382,117 @@ func TestBulkMultipleConcurrency(t *testing.T) {
 		assert.Empty(t, r.Error, "key %s should succeed", r.Key)
 		assert.NotEmpty(t, r.Data)
 	}
+}
+
+func TestNewS3HTTPClientHTTP2HealthCheck(t *testing.T) {
+	t.Run("default TLS enables HTTP/2 health checks", func(t *testing.T) {
+		client := newS3HTTPClient(false)
+		transport, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		assert.True(t, transport.ForceAttemptHTTP2)
+		require.NotNil(t, transport.HTTP2)
+		assert.Equal(t, defaultHTTP2SendPingTimeout, transport.HTTP2.SendPingTimeout)
+		assert.Equal(t, defaultHTTP2PingTimeout, transport.HTTP2.PingTimeout)
+		if transport.TLSClientConfig != nil {
+			assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+		}
+	})
+
+	t.Run("insecureSSL preserves HTTP/2 health checks", func(t *testing.T) {
+		client := newS3HTTPClient(true)
+		transport, ok := client.Transport.(*http.Transport)
+		require.True(t, ok)
+		assert.True(t, transport.ForceAttemptHTTP2)
+		require.NotNil(t, transport.HTTP2)
+		assert.Equal(t, defaultHTTP2SendPingTimeout, transport.HTTP2.SendPingTimeout)
+		assert.Equal(t, defaultHTTP2PingTimeout, transport.HTTP2.PingTimeout)
+		require.NotNil(t, transport.TLSClientConfig)
+		assert.True(t, transport.TLSClientConfig.InsecureSkipVerify)
+	})
+}
+
+type blackholeConn struct {
+	net.Conn
+	dropped atomic.Bool
+}
+
+func (c *blackholeConn) Read(b []byte) (int, error) {
+	if c.dropped.Load() {
+		// Block until Close() interrupts the read, simulating dropped packets without FIN/RST.
+		time.Sleep(5 * time.Second)
+		return 0, io.EOF
+	}
+	n, err := c.Conn.Read(b)
+	if c.dropped.Load() {
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+func (c *blackholeConn) Write(b []byte) (int, error) {
+	if c.dropped.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func TestHTTP2HealthCheckRecoversFromSilentDeadConnection(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		//nolint:errcheck
+		w.Write([]byte("ok"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	client := newS3HTTPClient(true)
+	transport := client.Transport.(*http.Transport)
+	transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 50 * time.Millisecond,
+		PingTimeout:     50 * time.Millisecond,
+	}
+
+	var dialCount atomic.Int32
+	var firstConn *blackholeConn
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wrapped := &blackholeConn{Conn: conn}
+		if dialCount.Add(1) == 1 {
+			firstConn = wrapped
+		}
+		return wrapped, nil
+	}
+
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, "HTTP/2.0", resp.Proto)
+	require.NoError(t, resp.Body.Close())
+	require.NotNil(t, firstConn)
+
+	// Silently drop all packets on the first HTTP/2 connection without sending FIN or RST.
+	firstConn.dropped.Store(true)
+
+	// Wait past SendPingTimeout + PingTimeout so the HTTP/2 health check closes the dead conn.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		if reqErr != nil {
+			return false
+		}
+		r, doErr := client.Do(req)
+		if doErr != nil {
+			return false
+		}
+		_ = r.Body.Close()
+		return r.StatusCode == http.StatusOK
+	}, 3*time.Second, 50*time.Millisecond)
+
+	assert.GreaterOrEqual(t, dialCount.Load(), int32(2))
 }

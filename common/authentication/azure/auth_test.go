@@ -30,10 +30,10 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/spiffe/go-spiffe/v2/svid/jwtsvid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dapr/components-contrib/common/authentication/spiffe/spiffetest"
 	spiffecontext "github.com/dapr/kit/crypto/spiffe/context"
 )
 
@@ -41,12 +41,6 @@ type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) Do(req *http.Request) (*http.Response, error) {
 	return f(req)
-}
-
-type jwtSourceFunc func(context.Context, jwtsvid.Params) (*jwtsvid.SVID, error)
-
-func (f jwtSourceFunc) FetchJWTSVID(ctx context.Context, params jwtsvid.Params) (*jwtsvid.SVID, error) {
-	return f(ctx, params)
 }
 
 const (
@@ -114,15 +108,7 @@ func TestDisableInstanceDiscovery(t *testing.T) {
 	const authorityHost = "private.example"
 	setWorkloadIdentityEnvironment(t, "https://"+authorityHost+"/")
 
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
-	claims := base64.RawURLEncoding.EncodeToString(fmt.Appendf(nil,
-		`{"sub":"spiffe://example.org/workload","aud":["%s"],"exp":%d}`,
-		AzureADTokenExchangeAudience, time.Now().Add(time.Hour).Unix()))
-	svid, err := jwtsvid.ParseInsecure(header+"."+claims+".c2lnbmF0dXJl", []string{AzureADTokenExchangeAudience})
-	require.NoError(t, err)
-	ctx := spiffecontext.WithJWT(t.Context(), jwtSourceFunc(func(context.Context, jwtsvid.Params) (*jwtsvid.SVID, error) {
-		return svid, nil
-	}))
+	ctx := spiffecontext.WithJWTMinter(t.Context(), new(spiffetest.Minter))
 
 	tests := []struct {
 		name     string

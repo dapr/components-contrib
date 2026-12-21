@@ -14,9 +14,13 @@ limitations under the License.
 package sqlite
 
 import (
+	"context"
+	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/components-contrib/nameresolution"
@@ -148,5 +152,86 @@ func TestSqliteNameResolver(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
 		err := nr.Close()
 		require.NoError(t, err)
+	})
+}
+
+func TestSqliteNameResolverClose(t *testing.T) {
+	initResolver := func(t *testing.T) (*resolver, string) {
+		t.Helper()
+
+		dbPath := filepath.Join(t.TempDir(), "nr.db")
+		nr := NewResolver(logger.NewLogger("test")).(*resolver)
+		require.NoError(t, nr.Init(t.Context(), nameresolution.Metadata{
+			Instance: nameresolution.Instance{
+				Address:          "127.0.0.1",
+				DaprInternalPort: 1234,
+				AppID:            "myapp",
+			},
+			Configuration: map[string]string{
+				"connectionString": dbPath,
+				"cleanupInterval":  "0",
+				"updateInterval":   "120s",
+				"busyTimeout":      "100ms",
+			},
+		}))
+		// Close can run twice, so this only releases the resolver on a failure path
+		t.Cleanup(func() { require.NoError(t, nr.Close()) })
+		return nr, dbPath
+	}
+
+	openDB := func(t *testing.T, dbPath string) *sql.DB {
+		t.Helper()
+
+		db, err := sql.Open("sqlite", "file:"+dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		return db
+	}
+
+	type queryer interface {
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	}
+	countHosts := func(t *testing.T, q queryer) int {
+		t.Helper()
+
+		var n int
+		require.NoError(t, q.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM hosts WHERE address = ?", "127.0.0.1:1234").Scan(&n))
+		return n
+	}
+
+	t.Run("deletes the host registration", func(t *testing.T) {
+		nr, dbPath := initResolver(t)
+		db := openDB(t, dbPath)
+		require.Equal(t, 1, countHosts(t, db))
+
+		require.NoError(t, nr.Close())
+		assert.Equal(t, 0, countHosts(t, db))
+	})
+
+	t.Run("another connection holds the write lock", func(t *testing.T) {
+		nr, dbPath := initResolver(t)
+
+		conn, err := openDB(t, dbPath).Conn(t.Context())
+		require.NoError(t, err)
+		_, err = conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE")
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := conn.ExecContext(context.Background(), "ROLLBACK")
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+		})
+
+		require.NoError(t, nr.Close())
+		// The deregistration failed, so the row is still there
+		assert.Equal(t, 1, countHosts(t, conn))
+	})
+
+	t.Run("the registration is already deleted", func(t *testing.T) {
+		nr, dbPath := initResolver(t)
+
+		_, err := openDB(t, dbPath).ExecContext(t.Context(), "DELETE FROM hosts")
+		require.NoError(t, err)
+
+		require.NoError(t, nr.Close())
 	})
 }

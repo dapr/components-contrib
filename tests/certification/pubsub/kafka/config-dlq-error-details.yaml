@@ -6,5 +6,5 @@ spec:
   features:
     - name: PubSub.Routing
       enabled: true
-    - name: Pubsub.DeadLetterErrorDetails
+    - name: PubsubDeadLetterErrorDetails
       enabled: true

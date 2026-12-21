@@ -96,3 +96,31 @@ func reasoningFromChoice(choice *llms.ContentChoice) string {
 	}
 	return ""
 }
+
+// assistantReasoning lists the reasoning of each assistant message in order,
+// with "" for one that has none, as conversation.ContextWithAssistantReasoning
+// expects. Clients drop no assistant message and keep their order, so the
+// position among assistant messages identifies the message on the wire.
+// Reasoning on any other role is dropped. It returns nil when no assistant
+// message carries reasoning.
+func assistantReasoning(messages []llms.MessageContent, reasoning map[int]string) []string {
+	if len(reasoning) == 0 {
+		return nil
+	}
+
+	var perAssistant []string
+	found := false
+	for i, message := range messages {
+		if message.Role != llms.ChatMessageTypeAI {
+			continue
+		}
+		perAssistant = append(perAssistant, reasoning[i])
+		if reasoning[i] != "" {
+			found = true
+		}
+	}
+	if !found {
+		return nil
+	}
+	return perAssistant
+}

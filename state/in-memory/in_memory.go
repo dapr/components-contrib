@@ -80,14 +80,15 @@ func (store *InMemoryStore) Close() error {
 		close(store.closeCh)
 	}
 
+	// Wait before taking the lock: the clean goroutine takes it too.
+	store.wg.Wait()
+
 	// release memory reference
 	store.lock.Lock()
 	defer store.lock.Unlock()
 	for k := range store.items {
 		delete(store.items, k)
 	}
-
-	store.wg.Wait()
 
 	return nil
 }

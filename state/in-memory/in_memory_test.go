@@ -15,6 +15,7 @@ package inmemory
 
 import (
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -262,4 +263,39 @@ func TestETagExpiredAndInOrder(t *testing.T) {
 		require.NoError(t, err)
 		assert.JSONEq(t, `"a1"`, string(res.Data))
 	})
+}
+
+// Close must return when it runs at the moment the background goroutine wakes
+// up to remove expired items. The goroutine wakes up one second after Init, so
+// the stores are closed at small steps around that second.
+func TestCloseDuringExpiredItemsCleanup(t *testing.T) {
+	const (
+		stores = 100
+		items  = 5000
+		step   = 200 * time.Microsecond
+	)
+
+	closed := make(chan struct{}, stores)
+	for i := range stores {
+		store := newStateStore(logger.NewLogger("test"))
+		for j := range items {
+			store.items[strconv.Itoa(j)] = &inMemStateStoreItem{}
+		}
+
+		go func() {
+			assert.NoError(t, store.Init(t.Context(), state.Metadata{}))
+			time.Sleep(time.Second + time.Duration(i-stores/2)*step)
+			assert.NoError(t, store.Close())
+			closed <- struct{}{}
+		}()
+	}
+
+	timeout := time.After(10 * time.Second)
+	for i := range stores {
+		select {
+		case <-closed:
+		case <-timeout:
+			require.Failf(t, "Close did not return", "%d of %d stores still closing", stores-i, stores)
+		}
+	}
 }

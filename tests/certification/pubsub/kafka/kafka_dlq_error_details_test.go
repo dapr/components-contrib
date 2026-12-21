@@ -50,7 +50,7 @@ const (
 
 // TestKafkaDlqErrorDetails covers dapr/dapr#8519 / dapr/dapr#11003.
 //
-// When Pubsub.DeadLetterErrorDetails is enabled and the subscription opts in
+// When PubsubDeadLetterErrorDetails is enabled and the subscription opts in
 // with deadLetterErrorDetails=true, an app DROP response that includes a
 // message must surface on the dead-letter publish:
 //   - CloudEvent path: errordetails CE extension
@@ -58,7 +58,7 @@ const (
 func TestKafkaDlqErrorDetails(t *testing.T) {
 	// Skipped until the runtime feature ships in the pinned daprd.
 	//
-	// Enrichment lives in github.com/dapr/dapr (Pubsub.DeadLetterErrorDetails
+	// Enrichment lives in github.com/dapr/dapr (PubsubDeadLetterErrorDetails
 	// preview feature + subscription metadata). The revision pinned in
 	// tests/certification/go.mod does not include it yet, so the DLQ event
 	// would arrive without details and the assertions below would fail.
@@ -68,7 +68,7 @@ func TestKafkaDlqErrorDetails(t *testing.T) {
 	// check beforehand, temporarily add:
 	//   replace github.com/dapr/dapr => ../../../dapr
 	// to tests/certification/go.mod (do not commit the replace).
-	t.Skip("needs daprd with Pubsub.DeadLetterErrorDetails; bump tests/certification/go.mod after dapr/dapr#11003")
+	t.Skip("needs daprd with PubsubDeadLetterErrorDetails; bump tests/certification/go.mod after dapr/dapr#11003")
 
 	var (
 		mu               sync.Mutex

@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
 	"reflect"
 	"strings"
 
@@ -134,16 +136,24 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 
 	var httpClient *http.Client
+	chatClient := conversation.WithHeaders(conversation.BuildHTTPClient(), headers)
 	if ts != nil {
 		httpClient = conversation.BuildBearerHTTPClient(ts)
-		options = append(options,
-			openai.WithToken(conversation.PlaceholderToken),
-			openai.WithHTTPClient(conversation.WithHeaders(httpClient, headers)),
-		)
+		chatClient = conversation.WithHeaders(httpClient, headers)
+		options = append(options, openai.WithToken(conversation.PlaceholderToken))
 		if strings.EqualFold(md.APIType, "azure") {
 			options = append(options, openai.WithAPIType(openai.APITypeAzureAD))
 		}
 	}
+	// Reasoning sent back on an assistant message goes out as reasoning_content,
+	// the field DeepSeek-style servers and Ollama read, and the reasoning field
+	// Ollama returns is read too. langchaingo's client does neither.
+	sendReasoning := acceptsReasoning(md)
+	if sendReasoning {
+		chatClient = conversation.WithReasoningField(chatClient, conversation.ReasoningContentField)
+	}
+	// This client replaces the one set by buildClientOptions.
+	options = append(options, openai.WithHTTPClient(chatClient))
 
 	if md.UseResponsesAPI {
 		o.Model, err = newResponsesModel(model, md.Key, md.Endpoint, md.ReasoningSummary, httpClient, headers)
@@ -162,7 +172,11 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 
 	if md.ResponseCacheTTL != nil {
-		cachedModel, cacheErr := conversation.CacheResponses(ctx, md.ResponseCacheTTL, o.Model)
+		cacheResponses := conversation.CacheResponses
+		if sendReasoning {
+			cacheResponses = conversation.CacheResponsesWithReasoning
+		}
+		cachedModel, cacheErr := cacheResponses(ctx, md.ResponseCacheTTL, o.Model)
 		if cacheErr != nil {
 			return cacheErr
 		}
@@ -171,6 +185,38 @@ func (o *OpenAI) Init(ctx context.Context, meta conversation.Metadata) error {
 	}
 
 	return nil
+}
+
+// acceptsReasoning reports whether the reasoning sent back on assistant
+// messages is sent to the configured endpoint. The Responses API path has no
+// support for it, and the Chat Completions APIs of OpenAI and Azure OpenAI have
+// no field for it: a caller may still hold reasoning from another provider.
+func acceptsReasoning(md OpenAILangchainMetadata) bool {
+	if md.UseResponsesAPI || strings.EqualFold(md.APIType, "azure") {
+		return false
+	}
+
+	// As in langchaingo, the endpoint comes from the environment when the
+	// metadata has none, and is OpenAI when neither does.
+	endpoint := md.Endpoint
+	if endpoint == "" {
+		var ok bool
+		if endpoint, ok = os.LookupEnv("OPENAI_BASE_URL"); !ok {
+			endpoint = os.Getenv("OPENAI_API_BASE")
+		}
+	}
+	if endpoint == "" {
+		return false
+	}
+
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	// The leading dot also matches regional hosts, such as eu.api.openai.com. A
+	// trailing dot is the absolute form of the same DNS name.
+	host := "." + strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return !strings.HasSuffix(host, ".api.openai.com") && !strings.HasSuffix(host, ".openai.azure.com")
 }
 
 const (

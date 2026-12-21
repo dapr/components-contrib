@@ -108,7 +108,7 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
 	}
 
 	s.wg.Add(1)
-	go s.renewRegistration()
+	go s.renewRegistration() //nolint:gosec // G118: the registration is renewed until Close, not for the life of the init context.
 
 	return nil
 }
@@ -314,9 +314,15 @@ func (s *resolver) Close() (err error) {
 	}
 
 	if s.db != nil {
+		// A failed deregistration is not an error of Close. Other hosts stop
+		// resolving this host when its last renewal is older than
+		// UpdateInterval, as for a host that stopped without a deregistration.
+		// If Close returned this error, daprd would exit with an error code at
+		// shutdown, for example when another sidecar holds the write lock of a
+		// shared database (SQLITE_BUSY).
 		err := s.deregisterHost(context.Background())
 		if err != nil {
-			errs = append(errs, err)
+			s.logger.Warnf("Failed to remove the host registration at shutdown: %v", err)
 		}
 
 		err = s.db.Close()

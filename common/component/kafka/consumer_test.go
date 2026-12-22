@@ -14,9 +14,11 @@ limitations under the License.
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1037,8 +1039,13 @@ func Test_ConsumeClaim(t *testing.T) {
 			awaitMs  = 200
 		)
 
+		logBuf := &syncBuffer{}
+		l := logger.NewLogger("kafka-bulk-flush-log-test")
+		l.SetOutputLevel(logger.DebugLevel)
+		l.SetOutput(logBuf)
+
 		k := &Kafka{
-			logger:              logger.NewLogger("test"),
+			logger:              l,
 			consumeRetryEnabled: false,
 			subscribeTopics:     make(map[string]SubscriptionHandlerConfig),
 		}
@@ -1056,6 +1063,7 @@ func Test_ConsumeClaim(t *testing.T) {
 			messages: make(chan *sarama.ConsumerMessage, maxCount+1),
 			topic:    topic,
 		}
+		mockClaim.On("Partition").Return(0)
 
 		var (
 			flushMu    sync.Mutex
@@ -1139,5 +1147,33 @@ func Test_ConsumeClaim(t *testing.T) {
 
 		cancel()
 		<-done
+
+		// Debug logs say why each batch was sent and when the timer was reset.
+		logs := logBuf.String()
+		assert.Equal(t, 1, strings.Count(logs, "Kafka bulk flush: reason=count topic="+topic+" partition=0 size=3"), logs)
+		assert.Equal(t, 1, strings.Count(logs, "Kafka bulk timer reset: topic="+topic+" partition=0 next=200ms"), logs)
+		// Exactly one timer flush: the partial batch. Ticks with an empty
+		// batch log nothing.
+		assert.Equal(t, 1, strings.Count(logs, "reason=timer"), logs)
+		assert.Equal(t, 1, strings.Count(logs, "Kafka bulk flush: reason=timer topic="+topic+" partition=0 size=1"), logs)
 	})
+}
+
+// syncBuffer is a bytes.Buffer that is safe to write from the consumer
+// goroutine while the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

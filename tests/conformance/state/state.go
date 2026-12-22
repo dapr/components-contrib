@@ -1227,9 +1227,11 @@ func ConformanceTests(t *testing.T, props map[string]string, statestore state.St
 					require.NoError(t, err)
 					assertEquals(t, firstValue, res)
 
-					// Second write expect fail
+					// Second write expect fail with an etag mismatch
 					err = statestore.Set(t.Context(), requestSet[1])
-					require.Error(t, err)
+					var etagErr *state.ETagError
+					require.ErrorAs(t, err, &etagErr)
+					assert.Equal(t, state.ETagMismatch, etagErr.Kind())
 				})
 			}
 		})

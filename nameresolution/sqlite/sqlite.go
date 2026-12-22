@@ -98,8 +98,9 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
 		MetadataTableName: s.metadata.MetadataTableName,
 	})
 	if err != nil {
-		// The runtime does not call Close when Init fails, and ResolveID cannot work without the hosts table
-		return errors.Join(fmt.Errorf("failed to perform migrations: %w", err), s.db.Close())
+		// Keep the connection open: daprd keeps the resolver after a failed Init and calls ResolveID for outbound invocations
+		// Migrations also fail when another sidecar holds the write lock, and lookups work again once it is released
+		return fmt.Errorf("failed to perform migrations: %w", err)
 	}
 
 	// Init the background GC

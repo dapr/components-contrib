@@ -276,6 +276,7 @@ func TestSqliteNameResolverInitFailure(t *testing.T) {
 			Configuration: map[string]string{
 				"connectionString": dbPath,
 				"cleanupInterval":  "1h",
+				"busyTimeout":      "100ms",
 			},
 		}
 	}
@@ -287,7 +288,8 @@ func TestSqliteNameResolverInitFailure(t *testing.T) {
 		_, err = db.Exec(query)
 		require.NoError(t, err)
 	}
-	t.Run("migration failure cleans up the database", func(t *testing.T) {
+
+	t.Run("migration failure keeps the database open", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "nr.db")
 		// A hosts table that the migrations did not create makes migration 0 fail
 		execRaw(t, dbPath, "CREATE TABLE hosts (id INTEGER)")
@@ -295,8 +297,43 @@ func TestSqliteNameResolverInitFailure(t *testing.T) {
 		nr := NewResolver(logger.NewLogger("test")).(*resolver)
 		err := nr.Init(t.Context(), md(dbPath))
 		require.ErrorContains(t, err, "failed to perform migrations")
+		t.Cleanup(func() { require.NoError(t, nr.Close()) })
 		require.NotNil(t, nr.db)
-		require.ErrorContains(t, nr.db.Ping(), "database is closed")
+		require.NoError(t, nr.db.PingContext(t.Context()))
+	})
+
+	t.Run("lookups work after a busy database fails the migrations", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "nr.db")
+
+		// Run the migrations once, so the hosts table exists
+		first := NewResolver(logger.NewLogger("test")).(*resolver)
+		require.NoError(t, first.Init(t.Context(), md(dbPath)))
+		require.NoError(t, first.Close())
+
+		// Hold the write lock on another connection for longer than busyTimeout
+		// Closing db also releases the lock if the test fails before the rollback
+		db, err := sql.Open("sqlite", "file:"+dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		_, err = conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE")
+		require.NoError(t, err)
+
+		nr := NewResolver(logger.NewLogger("test")).(*resolver)
+		err = nr.Init(t.Context(), md(dbPath))
+		require.ErrorContains(t, err, "failed to perform migrations")
+		require.ErrorContains(t, err, "SQLITE_BUSY")
+		t.Cleanup(func() { require.NoError(t, nr.Close()) })
+
+		_, err = conn.ExecContext(t.Context(), "ROLLBACK")
+		require.NoError(t, err)
+
+		execRaw(t, dbPath, "INSERT INTO hosts VALUES ('other', 'other:1', 'otherapp', '', unixepoch(CURRENT_TIMESTAMP))")
+		addr, err := nr.ResolveID(t.Context(), nameresolution.ResolveRequest{ID: "otherapp"})
+		require.NoError(t, err)
+		assert.Equal(t, "other:1", addr)
 	})
 
 	t.Run("registration failure keeps the database open for lookups", func(t *testing.T) {

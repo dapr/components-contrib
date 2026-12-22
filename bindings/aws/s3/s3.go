@@ -57,9 +57,6 @@ const (
 	metadataStorageClass = "storageClass"
 	metadataTags         = "tags"
 
-	metadataServerSideEncryption = "serverSideEncryption"
-	metadataSSEKMSKeyID          = "sseKmsKeyId"
-
 	metatadataContentType = "Content-Type"
 	metadataKey           = "key"
 
@@ -851,12 +848,12 @@ func (metadata s3Metadata) validateServerSideEncryption() error {
 	switch tmtypes.ServerSideEncryption(metadata.ServerSideEncryption) {
 	case "", tmtypes.ServerSideEncryptionAes256:
 		if metadata.SSEKMSKeyID != "" {
-			return fmt.Errorf("%s requires %s to be %q or %q", metadataSSEKMSKeyID, metadataServerSideEncryption,
+			return fmt.Errorf("sseKmsKeyId requires serverSideEncryption to be %q or %q",
 				tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
 		}
 	case tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse:
 	default:
-		return fmt.Errorf("invalid %s %q: must be %q, %q or %q", metadataServerSideEncryption, metadata.ServerSideEncryption,
+		return fmt.Errorf("invalid serverSideEncryption %q: must be %q, %q or %q", metadata.ServerSideEncryption,
 			tmtypes.ServerSideEncryptionAes256, tmtypes.ServerSideEncryptionAwsKms, tmtypes.ServerSideEncryptionAwsKmsDsse)
 	}
 	return nil
@@ -904,18 +901,6 @@ func (metadata s3Metadata) mergeWithRequestMetadata(req *bindings.InvokeRequest)
 
 	if val, ok := req.Metadata[metadataStorageClass]; ok && val != "" {
 		merged.StorageClass = val
-	}
-
-	if val, ok := req.Metadata[metadataServerSideEncryption]; ok && val != "" {
-		merged.ServerSideEncryption = val
-	}
-
-	if val, ok := req.Metadata[metadataSSEKMSKeyID]; ok && val != "" {
-		merged.SSEKMSKeyID = val
-	}
-
-	if err := merged.validateServerSideEncryption(); err != nil {
-		return merged, err
 	}
 
 	return merged, nil

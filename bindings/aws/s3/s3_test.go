@@ -1468,29 +1468,6 @@ func TestParseMetadataServerSideEncryption(t *testing.T) {
 	})
 }
 
-func TestMergeWithRequestMetadataServerSideEncryption(t *testing.T) {
-	t.Run("request metadata overrides component metadata", func(t *testing.T) {
-		meta := s3Metadata{Bucket: "test", ServerSideEncryption: "AES256"}
-
-		merged, err := meta.mergeWithRequestMetadata(&bindings.InvokeRequest{Metadata: map[string]string{
-			"serverSideEncryption": "aws:kms",
-			"sseKmsKeyId":          testKMSKeyARN,
-		}})
-		require.NoError(t, err)
-		assert.Equal(t, "aws:kms", merged.ServerSideEncryption)
-		assert.Equal(t, testKMSKeyARN, merged.SSEKMSKeyID)
-	})
-
-	t.Run("rejects an invalid combination", func(t *testing.T) {
-		meta := s3Metadata{Bucket: "test", ServerSideEncryption: "AES256"}
-
-		_, err := meta.mergeWithRequestMetadata(&bindings.InvokeRequest{Metadata: map[string]string{
-			"sseKmsKeyId": testKMSKeyARN,
-		}})
-		require.ErrorContains(t, err, "sseKmsKeyId")
-	})
-}
-
 func TestCreateServerSideEncryption(t *testing.T) {
 	t.Run("sends no encryption headers by default", func(t *testing.T) {
 		srv, putHeaders := headerRecordingS3Server(t)
@@ -1526,22 +1503,23 @@ func TestCreateServerSideEncryption(t *testing.T) {
 		assert.Equal(t, testKMSKeyARN, headers.Get(headerSSEKMSKeyID))
 	})
 
-	t.Run("sends the encryption headers from request metadata", func(t *testing.T) {
+	t.Run("ignores encryption settings in request metadata", func(t *testing.T) {
 		srv, putHeaders := headerRecordingS3Server(t)
 		s := newTestAWSS3(t, srv.URL)
 
 		_, err := s.create(t.Context(), &bindings.InvokeRequest{
 			Data: []byte("hello"),
 			Metadata: map[string]string{
-				"key":                  "aes.txt",
-				"serverSideEncryption": "AES256",
+				"key":                  "request.txt",
+				"serverSideEncryption": "aws:kms",
+				"sseKmsKeyId":          testKMSKeyARN,
 			},
 		})
 		require.NoError(t, err)
 
-		headers := putHeaders("/test/aes.txt")
+		headers := putHeaders("/test/request.txt")
 		require.NotNil(t, headers)
-		assert.Equal(t, "AES256", headers.Get(headerServerSideEncryption))
+		assert.Empty(t, headers.Get(headerServerSideEncryption))
 		assert.Empty(t, headers.Get(headerSSEKMSKeyID))
 	})
 }

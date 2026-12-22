@@ -163,6 +163,10 @@ func (r *StateStore) writeFile(ctx context.Context, req *state.SetRequest) error
 		if req.HasETag() && isETagConflictError(err) {
 			return state.NewETagError(state.ETagMismatch, err)
 		}
+		// With If-None-Match: *, an existing blob makes the upload fail with BlobAlreadyExists or ConditionNotMet
+		if req.Options.Concurrency == state.FirstWrite && !req.HasETag() && bloberror.HasCode(err, bloberror.BlobAlreadyExists, bloberror.ConditionNotMet) {
+			return state.NewETagError(state.ETagMismatch, err)
+		}
 
 		return fmt.Errorf("error uploading blob: %w", err)
 	}

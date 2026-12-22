@@ -265,6 +265,54 @@ func TestSqliteNameResolverCleanupBoundary(t *testing.T) {
 	assert.Equal(t, []string{"127.0.0.1:1234", "in-grace"}, addresses)
 }
 
+func TestRenewalPeriod(t *testing.T) {
+	tests := map[string]struct {
+		updateInterval time.Duration
+		timeout        time.Duration
+		expect         time.Duration
+	}{
+		"defaults":                             {updateInterval: 5 * time.Second, timeout: time.Second, expect: 3 * time.Second},
+		"long interval":                        {updateInterval: 120 * time.Second, timeout: 5 * time.Second, expect: 114 * time.Second},
+		"smallest difference with full margin": {updateInterval: 3 * time.Second, timeout: time.Second, expect: time.Second},
+		"margin limited to half":               {updateInterval: 5 * time.Second, timeout: 3500 * time.Millisecond, expect: 750 * time.Millisecond},
+		"smallest valid difference":            {updateInterval: 5 * time.Second, timeout: 4 * time.Second, expect: 500 * time.Millisecond},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expect, renewalPeriod(tc.updateInterval, tc.timeout))
+		})
+	}
+}
+
+func TestSqliteNameResolverRenewsWithSmallestDifference(t *testing.T) {
+	nr := NewResolver(logger.NewLogger("test")).(*resolver)
+	require.NoError(t, nr.Init(t.Context(), nameresolution.Metadata{
+		Instance: nameresolution.Instance{
+			Address:          "127.0.0.1",
+			DaprInternalPort: 1234,
+			AppID:            "myapp",
+		},
+		Configuration: map[string]string{
+			"connectionString": filepath.Join(t.TempDir(), "nr.db"),
+			"cleanupInterval":  "0",
+			// Validation requires updateInterval - timeout >= 1s
+			"updateInterval": "5s",
+			"timeout":        "4s",
+		},
+	}))
+	t.Cleanup(func() { require.NoError(t, nr.Close()) })
+
+	_, err := nr.db.ExecContext(t.Context(), "UPDATE hosts SET last_update = 0")
+	require.NoError(t, err)
+
+	assert.Eventually(t, func() bool {
+		var lastUpdate int64
+		err := nr.db.QueryRowContext(t.Context(), "SELECT last_update FROM hosts WHERE registration_id = ?", nr.registrationID).Scan(&lastUpdate)
+		return err == nil && lastUpdate > 0
+	}, 10*time.Second, 50*time.Millisecond, "the registration must be renewed")
+}
+
 func TestSqliteNameResolverInitFailure(t *testing.T) {
 	md := func(dbPath string) nameresolution.Metadata {
 		return nameresolution.Metadata{

@@ -44,6 +44,10 @@ var errRegistrationLost = errors.New("host registration lost")
 // last_update has a resolution of one second, so one second is enough.
 const cleanupSafetyMargin = time.Second
 
+// renewalSafetyMargin is subtracted from the renewal period on top of Timeout.
+// last_update has a resolution of one second, so without it a live host whose renewal is slow can look UpdateInterval old, and ResolveID skips it.
+const renewalSafetyMargin = time.Second
+
 type resolver struct {
 	logger         logger.Logger
 	metadata       sqliteMetadata
@@ -179,6 +183,14 @@ func (s *resolver) registerHost(ctx context.Context) error {
 	return nil
 }
 
+// renewalPeriod returns the time between two renewals of the host's registration.
+// The record has to be updated every updateInterval, but a renewal can take up to timeout, so the period is at most updateInterval - timeout.
+// The safety margin is at most half of that, so the period stays positive for every valid configuration (updateInterval - timeout >= 1s).
+func renewalPeriod(updateInterval time.Duration, timeout time.Duration) time.Duration {
+	slack := updateInterval - timeout
+	return slack - min(renewalSafetyMargin, slack/2)
+}
+
 // In backgrounds, periodically renews the host's registration
 // Should be invoked in a background goroutine
 func (s *resolver) renewRegistration() {
@@ -186,12 +198,8 @@ func (s *resolver) renewRegistration() {
 
 	addr := s.metadata.GetAddress()
 
-	// Update every UpdateInterval - Timeout
-	// This is because the record has to be updated every UpdateInterval, but we allow up to "timeout" for it to be performed
-	// The "- 1" subtracts one nanosecond, which only keeps the period strictly below UpdateInterval - Timeout
-	// Validation requires UpdateInterval - Timeout >= 1s, so the period is always positive
-	d := s.metadata.UpdateInterval - s.metadata.Timeout - 1
-	s.logger.Debugf("Started renewing host registration in background with interval %v", s.metadata.UpdateInterval)
+	d := renewalPeriod(s.metadata.UpdateInterval, s.metadata.Timeout)
+	s.logger.Debugf("Started renewing host registration in background with interval %v", d)
 	t := time.NewTicker(d)
 	defer t.Stop()
 

@@ -100,6 +100,7 @@ func TestCreateMetadata(t *testing.T) {
 		assert.Equal(t, fanoutExchangeKind, m.ExchangeKind)
 		assert.True(t, m.Durable)
 		assert.False(t, m.PublishMessagePropertiesToMetadata)
+		assert.False(t, m.EscapeHeaders)
 	})
 
 	invalidDeliveryModes := []string{"3", "10", "-1"}

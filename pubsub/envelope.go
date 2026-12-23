@@ -214,6 +214,6 @@ func ApplyMetadata(cloudEvent map[string]interface{}, componentFeatures []Featur
 		// Max time in golang is currently 292277024627-12-06T15:30:07.999999999Z.
 		// So, we have some time before the overflow below happens :)
 		expiration := now.Add(ttl)
-		cloudEvent[ExpirationField] = expiration.Format(time.RFC3339)
+		cloudEvent[ExpirationField] = expiration.Format(time.RFC3339Nano)
 	}
 }

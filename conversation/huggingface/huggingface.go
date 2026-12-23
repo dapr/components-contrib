@@ -53,7 +53,7 @@ func (h *Huggingface) Init(ctx context.Context, meta conversation.Metadata) erro
 		return err
 	}
 
-	// Resolve model via central helper (uses metadata, then env var, then default)
+	// Resolve model via central helper (uses env var, then metadata, then default)
 	model := conversation.GetHuggingFaceModel(m.Model)
 	endpoint := strings.Replace(defaultEndpoint, "{{model}}", model, 1)
 	if m.Endpoint != "" {

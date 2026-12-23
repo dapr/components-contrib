@@ -61,7 +61,7 @@ func (m *Mistral) Init(ctx context.Context, meta conversation.Metadata) error {
 		return errors.New("headers is not supported by the mistral component")
 	}
 
-	// Resolve model via central helper (uses metadata, then env var, then default)
+	// Resolve model via central helper (uses env var, then metadata, then default)
 	model := conversation.GetMistralModel(md.Model)
 	options := []mistral.Option{
 		mistral.WithModel(model),

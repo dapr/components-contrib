@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -65,8 +66,10 @@ const (
 	bulkGetOperation       = "bulkGet"
 	bulkCreateOperation    = "bulkCreate"
 	bulkDeleteOperation    = "bulkDelete"
-	defaultBulkConcurrency = 10
-	maxDeleteBatchSize     = 1000
+	defaultBulkConcurrency      = 10
+	maxDeleteBatchSize          = 1000
+	defaultHTTP2SendPingTimeout = 30 * time.Second
+	defaultHTTP2PingTimeout     = 15 * time.Second
 )
 
 // AWSS3 is a binding for an AWS S3 storage bucket.
@@ -174,23 +177,13 @@ func (s *AWSS3) Init(ctx context.Context, metadata bindings.Metadata) error {
 		SessionToken: m.SessionToken,
 	}
 
-	var awsCfg aws.Config
-	if s.metadata.InsecureSSL {
-		customTransport := http.DefaultTransport.(*http.Transport).Clone()
-		customTransport.TLSClientConfig = &tls.Config{
-			//nolint:gosec
-			InsecureSkipVerify: true,
-		}
-		client := &http.Client{Transport: customTransport}
-		awsCfg, err = awsCommon.NewConfig(ctx, configOpts, awsCommon.WithHTTPClient(client))
-		if err == nil {
-			s.logger.Infof("aws s3: you are using 'insecureSSL'/'insecureTLS' to skip server config verify which is unsafe!")
-		}
-	} else {
-		awsCfg, err = awsCommon.NewConfig(ctx, configOpts)
-	}
+	client := newS3HTTPClient(s.metadata.InsecureSSL)
+	awsCfg, err := awsCommon.NewConfig(ctx, configOpts, awsCommon.WithHTTPClient(client))
 	if err != nil {
 		return err
+	}
+	if s.metadata.InsecureSSL {
+		s.logger.Infof("aws s3: you are using 'insecureSSL'/'insecureTLS' to skip server config verify which is unsafe!")
 	}
 
 	s.s3Client = s3.NewFromConfig(awsCfg, func(o *s3.Options) {
@@ -201,6 +194,23 @@ func (s *AWSS3) Init(ctx context.Context, metadata bindings.Metadata) error {
 	s.presigner = s3.NewPresignClient(s.s3Client)
 
 	return nil
+}
+
+func newS3HTTPClient(insecureSSL bool) *awshttp.BuildableClient {
+	return awshttp.NewBuildableClient().WithTransportOptions(func(transport *http.Transport) {
+		transport.ForceAttemptHTTP2 = true
+		transport.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout: defaultHTTP2SendPingTimeout,
+			PingTimeout:     defaultHTTP2PingTimeout,
+		}
+		if insecureSSL {
+			if transport.TLSClientConfig == nil {
+				transport.TLSClientConfig = &tls.Config{} //nolint:gosec
+			}
+			//nolint:gosec
+			transport.TLSClientConfig.InsecureSkipVerify = true
+		}
+	})
 }
 
 func (s *AWSS3) Close() error {

@@ -14,18 +14,30 @@ limitations under the License.
 package s3
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	b64 "encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -33,6 +45,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/components-contrib/bindings"
+	awsCommon "github.com/dapr/components-contrib/common/aws"
+	awsCommonAuth "github.com/dapr/components-contrib/common/aws/auth"
 	"github.com/dapr/kit/logger"
 	"github.com/dapr/kit/ptr"
 )
@@ -1378,4 +1392,263 @@ func TestBulkMultipleConcurrency(t *testing.T) {
 		assert.Empty(t, r.Error, "key %s should succeed", r.Key)
 		assert.NotEmpty(t, r.Data)
 	}
+}
+
+func TestNewS3HTTPClientHTTP2HealthCheck(t *testing.T) {
+	t.Run("default TLS enables HTTP/2 health checks", func(t *testing.T) {
+		client := newS3HTTPClient(false)
+		transport := client.GetTransport()
+		require.NotNil(t, transport)
+		assert.True(t, transport.ForceAttemptHTTP2)
+		require.NotNil(t, transport.HTTP2)
+		assert.Equal(t, defaultHTTP2SendPingTimeout, transport.HTTP2.SendPingTimeout)
+		assert.Equal(t, defaultHTTP2PingTimeout, transport.HTTP2.PingTimeout)
+		if transport.TLSClientConfig != nil {
+			assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+		}
+	})
+
+	t.Run("insecureSSL preserves HTTP/2 health checks", func(t *testing.T) {
+		client := newS3HTTPClient(true)
+		transport := client.GetTransport()
+		require.NotNil(t, transport)
+		assert.True(t, transport.ForceAttemptHTTP2)
+		require.NotNil(t, transport.HTTP2)
+		assert.Equal(t, defaultHTTP2SendPingTimeout, transport.HTTP2.SendPingTimeout)
+		assert.Equal(t, defaultHTTP2PingTimeout, transport.HTTP2.PingTimeout)
+		require.NotNil(t, transport.TLSClientConfig)
+		assert.True(t, transport.TLSClientConfig.InsecureSkipVerify)
+	})
+}
+
+func TestNewS3HTTPClientWithCustomCABundle(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	require.NoError(t, os.WriteFile(caPath, pemBytes, 0o600))
+
+	t.Setenv("AWS_CA_BUNDLE", caPath)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+
+	cfg, err := awsCommon.NewConfig(
+		t.Context(),
+		awsCommonAuth.Options{
+			Logger: logger.NewLogger("test"),
+			Region: "us-east-1",
+		},
+		awsCommon.WithHTTPClient(newS3HTTPClient(false)),
+	)
+	require.NoError(t, err)
+	_, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+	assert.True(t, ok)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{leafDER},
+			PrivateKey:  leafKey,
+		}},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := cfg.HTTPClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "HTTP/2.0", resp.Proto)
+}
+
+type blackholeConn struct {
+	net.Conn
+	dropped   atomic.Bool
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newBlackholeConn(conn net.Conn) *blackholeConn {
+	return &blackholeConn{
+		Conn:   conn,
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *blackholeConn) Read(b []byte) (int, error) {
+	if c.dropped.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Read(b)
+	if c.dropped.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *blackholeConn) Write(b []byte) (int, error) {
+	if c.dropped.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *blackholeConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+	})
+	return c.Conn.Close()
+}
+
+func TestHTTP2HealthCheckRecoversFromSilentDeadConnection(t *testing.T) {
+	newTestServer := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			//nolint:errcheck
+			w.Write([]byte("ok"))
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("with health checks enabled recovers on new connection", func(t *testing.T) {
+		srv := newTestServer(t)
+
+		var dialCount atomic.Int32
+		var firstConn *blackholeConn
+		dialer := &net.Dialer{}
+
+		client := newS3HTTPClient(true).WithTransportOptions(func(transport *http.Transport) {
+			transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			transport.HTTP2 = &http.HTTP2Config{
+				SendPingTimeout: 50 * time.Millisecond,
+				PingTimeout:     50 * time.Millisecond,
+			}
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wrapped := newBlackholeConn(conn)
+				if dialCount.Add(1) == 1 {
+					firstConn = wrapped
+				}
+				return wrapped, nil
+			}
+		})
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, "HTTP/2.0", resp.Proto)
+		require.NoError(t, resp.Body.Close())
+		require.NotNil(t, firstConn)
+		t.Cleanup(func() {
+			_ = firstConn.Close()
+		})
+
+		// Silently drop all packets on the first HTTP/2 connection without sending FIN or RST.
+		firstConn.dropped.Store(true)
+
+		require.Eventually(t, func() bool {
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			rReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			if reqErr != nil {
+				return false
+			}
+			r, doErr := client.Do(rReq)
+			if doErr != nil {
+				return false
+			}
+			_ = r.Body.Close()
+			return r.StatusCode == http.StatusOK
+		}, 3*time.Second, 50*time.Millisecond)
+
+		assert.GreaterOrEqual(t, dialCount.Load(), int32(2))
+	})
+
+	t.Run("without health checks dead connection is reused and fails", func(t *testing.T) {
+		srv := newTestServer(t)
+
+		var dialCount atomic.Int32
+		var firstConn *blackholeConn
+		dialer := &net.Dialer{}
+
+		client := newS3HTTPClient(true).WithTransportOptions(func(transport *http.Transport) {
+			transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			transport.HTTP2 = nil
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wrapped := newBlackholeConn(conn)
+				if dialCount.Add(1) == 1 {
+					firstConn = wrapped
+				}
+				return wrapped, nil
+			}
+		})
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, "HTTP/2.0", resp.Proto)
+		require.NoError(t, resp.Body.Close())
+		require.NotNil(t, firstConn)
+		t.Cleanup(func() {
+			_ = firstConn.Close()
+		})
+
+		firstConn.dropped.Store(true)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		defer cancel()
+		rReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		_, err = client.Do(rReq)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), dialCount.Load())
+	})
 }

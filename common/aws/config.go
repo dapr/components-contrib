@@ -2,7 +2,7 @@ package aws
 
 import (
 	"context"
-	"net/http"
+	"reflect"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -14,7 +14,7 @@ type ConfigOption func(*ConfigOptions)
 
 type ConfigOptions struct {
 	CredentialProvider aws.CredentialsProvider
-	HTTPClient         *http.Client
+	HTTPClient         aws.HTTPClient
 }
 
 // WithCredentialProvider allows for passing a custom credential provider,
@@ -25,7 +25,7 @@ func WithCredentialProvider(provider aws.CredentialsProvider) func(*ConfigOption
 	}
 }
 
-func WithHTTPClient(client *http.Client) func(*ConfigOptions) {
+func WithHTTPClient(client aws.HTTPClient) func(*ConfigOptions) {
 	return func(opts *ConfigOptions) {
 		opts.HTTPClient = client
 	}
@@ -61,7 +61,7 @@ func NewConfig(ctx context.Context, authOptions auth.Options, opts ...ConfigOpti
 		)
 	}
 
-	if options.HTTPClient != nil {
+	if !isNilHTTPClient(options.HTTPClient) {
 		configLoadOptions = append(
 			configLoadOptions,
 			config.WithHTTPClient(options.HTTPClient),
@@ -86,4 +86,12 @@ func NewConfig(ctx context.Context, authOptions auth.Options, opts ...ConfigOpti
 		// else use the sdk default external config if possible
 	}
 	return config.LoadDefaultConfig(ctx, configLoadOptions...)
+}
+
+func isNilHTTPClient(client aws.HTTPClient) bool {
+	if client == nil {
+		return true
+	}
+	v := reflect.ValueOf(client)
+	return v.Kind() == reflect.Ptr && v.IsNil()
 }

@@ -265,6 +265,94 @@ func TestSqliteNameResolverCleanupBoundary(t *testing.T) {
 	assert.Equal(t, []string{"127.0.0.1:1234", "in-grace"}, addresses)
 }
 
+func TestFirstRenewalDelay(t *testing.T) {
+	d := 3 * time.Second
+	for range 1000 {
+		got := firstRenewalDelay(d)
+		require.GreaterOrEqual(t, got, d/2)
+		require.LessOrEqual(t, got, d)
+	}
+
+	// Too small to jitter
+	assert.Equal(t, time.Duration(1), firstRenewalDelay(1))
+}
+
+// initWithBlockedRenewals returns a resolver whose renewals fail until the block_renewal trigger is dropped
+// Each failed attempt adds a row to the attempts table, because RAISE(FAIL) keeps earlier changes of the statement
+func initWithBlockedRenewals(t *testing.T, updateInterval string, timeout string) *resolver {
+	t.Helper()
+
+	nr := NewResolver(logger.NewLogger("test")).(*resolver)
+	err := nr.Init(t.Context(), nameresolution.Metadata{
+		Instance: nameresolution.Instance{
+			Address:          "127.0.0.1",
+			DaprInternalPort: 1234,
+			AppID:            "myapp",
+		},
+		Configuration: map[string]string{
+			"connectionString": filepath.Join(t.TempDir(), "nr.db"),
+			"cleanupInterval":  "0",
+			"updateInterval":   updateInterval,
+			"timeout":          timeout,
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, nr.Close())
+	})
+
+	for _, query := range []string{
+		"UPDATE hosts SET last_update = 0",
+		"CREATE TABLE attempts (id INTEGER PRIMARY KEY)",
+		`CREATE TRIGGER block_renewal BEFORE UPDATE ON hosts BEGIN
+			INSERT INTO attempts (id) VALUES (NULL);
+			SELECT RAISE(FAIL, 'blocked');
+		END`,
+	} {
+		_, err = nr.db.Exec(query)
+		require.NoError(t, err)
+	}
+
+	return nr
+}
+
+func waitForRenewalAttempt(t *testing.T, nr *resolver) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var n int
+		err := nr.db.QueryRow("SELECT COUNT(*) FROM attempts").Scan(&n)
+		return err == nil && n > 0
+	}, 10*time.Second, 10*time.Millisecond, "no renewal was attempted")
+}
+
+func TestSqliteNameResolverRenewsAfterFailure(t *testing.T) {
+	nr := initWithBlockedRenewals(t, "3s", "1s")
+	waitForRenewalAttempt(t, nr)
+
+	// Let the first renewal use up its timeout (1s) and fail
+	// The second one starts 2s after the first
+	time.Sleep(1500 * time.Millisecond)
+
+	_, err := nr.db.Exec("DROP TRIGGER block_renewal")
+	require.NoError(t, err)
+
+	assert.Eventually(t, func() bool {
+		var lastUpdate int64
+		err := nr.db.QueryRow("SELECT last_update FROM hosts WHERE registration_id = ?", nr.registrationID).Scan(&lastUpdate)
+		return err == nil && lastUpdate > 0
+	}, 10*time.Second, 50*time.Millisecond, "a later renewal must run after one fails")
+}
+
+func TestSqliteNameResolverCloseCancelsRenewal(t *testing.T) {
+	// The blocked renewal retries for the whole timeout (10s) unless Close cancels it
+	nr := initWithBlockedRenewals(t, "12s", "10s")
+	waitForRenewalAttempt(t, nr)
+
+	start := time.Now()
+	require.NoError(t, nr.Close())
+	assert.Less(t, time.Since(start), 2*time.Second, "Close must cancel the renewal in progress")
+}
+
 func TestSqliteNameResolverInitFailure(t *testing.T) {
 	md := func(dbPath string) nameresolution.Metadata {
 		return nameresolution.Metadata{

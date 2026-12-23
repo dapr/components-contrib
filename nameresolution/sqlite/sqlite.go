@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,15 +52,19 @@ type resolver struct {
 	gc             commonsql.GarbageCollector
 	registrationID string
 	closed         atomic.Bool
-	closeCh        chan struct{}
+	runCtx         context.Context
+	runCancel      context.CancelFunc
 	wg             sync.WaitGroup
 }
 
 // NewResolver creates a name resolver that is based on a SQLite DB.
 func NewResolver(logger logger.Logger) nameresolution.Resolver {
+	// Canceled by Close to stop the renewal loop, including a renewal that is in progress
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &resolver{
-		logger:  logger,
-		closeCh: make(chan struct{}),
+		logger:    logger,
+		runCtx:    runCtx,
+		runCancel: runCancel,
 	}
 }
 
@@ -117,7 +122,7 @@ func (s *resolver) Init(ctx context.Context, md nameresolution.Metadata) error {
 	}
 
 	s.wg.Add(1)
-	go s.renewRegistration() //nolint:gosec // G118: the registration is renewed until Close, not for the life of the init context.
+	go s.renewRegistration()
 
 	return nil
 }
@@ -192,39 +197,55 @@ func (s *resolver) renewRegistration() {
 	// Validation requires UpdateInterval - Timeout >= 1s, so the period is always positive
 	d := s.metadata.UpdateInterval - s.metadata.Timeout - 1
 	s.logger.Debugf("Started renewing host registration in background with interval %v", s.metadata.UpdateInterval)
-	t := time.NewTicker(d)
-	defer t.Stop()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Sidecars that share a database and start together would otherwise renew at the same time
+	// The first renewal is moved earlier by a random amount, which spreads the writes and never shortens the margin before expiry
+	t := time.NewTimer(firstRenewalDelay(d))
+	defer t.Stop()
 
 	for {
 		select {
-		case <-s.closeCh:
+		case <-s.runCtx.Done():
 			// Component is closing
 			s.logger.Debug("Stopped renewing host registration: component is closing")
 			return
 
 		case <-t.C:
-			// Renew on the ticker
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				err := s.doRenewRegistration(ctx, addr)
-				if err != nil {
-					// Log errors
-					s.logger.Errorf("Failed to update host registration: %v", err)
+			// Reset the timer before renewing, so the time a renewal takes does not delay the next one
+			// If the timer fires during a slow renewal, the next renewal starts as soon as this one ends
+			t.Reset(d)
 
-					if errors.Is(err, errRegistrationLost) {
-						// This means that our registration has been taken over by another host
-						// It should never happen unless there's something really bad going on
-						// Panicking here to force a restart of Dapr
-						s.logger.Fatalf("Host registration lost")
-					}
-				}
-			}()
+			err := s.doRenewRegistration(s.runCtx, addr)
+			switch {
+			case err == nil:
+				// Renewed
+
+			case errors.Is(err, errRegistrationLost):
+				// This means that our registration has been taken over by another host
+				// It should never happen unless there's something really bad going on
+				// Panicking here to force a restart of Dapr
+				s.logger.Errorf("Failed to update host registration: %v", err)
+				s.logger.Fatalf("Host registration lost")
+
+			case s.runCtx.Err() != nil:
+				// Close canceled the renewal, so this is not a failure
+				s.logger.Debug("Stopped renewing host registration: component is closing")
+				return
+
+			default:
+				// Log the error and try again at the next tick
+				s.logger.Errorf("Failed to update host registration: %v", err)
+			}
 		}
 	}
+}
+
+// firstRenewalDelay returns a random delay in [d/2, d] for the first renewal
+func firstRenewalDelay(d time.Duration) time.Duration {
+	if d/2 <= 0 {
+		return d
+	}
+	return d - rand.N(d/2+1) //nolint:gosec // Jitter does not need a secure random source
 }
 
 func (s *resolver) doRenewRegistration(ctx context.Context, addr string) error {
@@ -320,7 +341,7 @@ func (s *resolver) Close() (err error) {
 		return nil
 	}
 
-	close(s.closeCh)
+	s.runCancel()
 	s.wg.Wait()
 
 	errs := make([]error, 0)

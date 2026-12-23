@@ -19,16 +19,97 @@ import (
 	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	redis "github.com/go-redis/redis/v8"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	rediscomponent "github.com/dapr/components-contrib/common/component/redis"
+	"github.com/dapr/components-contrib/contenttype"
+	daprmetadata "github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/kit/logger"
 	"github.com/dapr/kit/ptr"
 )
+
+func TestBulkGet(t *testing.T) {
+	s, client := setupMiniredis()
+	t.Cleanup(s.Close)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	store := newStateStore(logger.NewLogger("test"))
+	store.client = client
+	store.clientHasJSON = true
+
+	require.NoError(t, client.DoWrite(t.Context(), "HSET", "first", "data", `{"a":1}`, "version", "4"))
+	// Miniredis has no RedisJSON module, so provide its reply for this key.
+	require.NoError(t, s.Server().Register("JSON.GET", func(peer *server.Peer, _ string, args []string) {
+		if len(args) != 1 || args[0] != "second" {
+			peer.WriteError("ERR unexpected JSON.GET key")
+			return
+		}
+		peer.WriteBulk(`{"data":{"b":2},"version":9}`)
+	}))
+
+	requests := []state.GetRequest{
+		{Key: "second", Metadata: map[string]string{daprmetadata.ContentType: contenttype.JSONContentType}},
+		{Key: "missing"},
+		{Key: "first"},
+	}
+	items, err := store.BulkGet(t.Context(), requests, state.BulkGetOpts{})
+	require.NoError(t, err)
+	require.Equal(t, []state.BulkGetResponse{
+		{Key: "second", Data: []byte(`{"b":2}`), ETag: ptr.Of("9")},
+		{Key: "missing"},
+		{Key: "first", Data: []byte(`{"a":1}`), ETag: ptr.Of("4")},
+	}, items)
+
+	for i := range requests {
+		single, getErr := store.Get(t.Context(), &requests[i])
+		require.NoError(t, getErr)
+		assert.Equal(t, single.Metadata, items[i].Metadata)
+	}
+}
+
+func TestBulkGetLegacyValuesAndKeyErrors(t *testing.T) {
+	s, client := setupMiniredis()
+	t.Cleanup(s.Close)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	store := newStateStore(logger.NewLogger("test"))
+	store.client = client
+
+	require.NoError(t, s.Set("legacy", "plain value"))
+	require.NoError(t, client.DoWrite(t.Context(), "LPUSH", "list", "value"))
+	require.NoError(t, client.DoWrite(t.Context(), "HSET", "hash", "data", "value", "version", "1"))
+	require.NoError(t, client.DoWrite(t.Context(), "HSET", "incomplete", "data", "value"))
+
+	requests := []state.GetRequest{{Key: "legacy"}, {Key: "list"}, {Key: "hash"}, {Key: "incomplete"}}
+	items, err := store.BulkGet(t.Context(), requests, state.BulkGetOpts{})
+	require.NoError(t, err)
+	require.Len(t, items, len(requests))
+	assert.Equal(t, state.BulkGetResponse{Key: "legacy", Data: []byte("plain value")}, items[0])
+	assert.Equal(t, state.BulkGetResponse{Key: "hash", Data: []byte("value"), ETag: ptr.Of("1")}, items[2])
+	for _, i := range []int{1, 3} {
+		_, getErr := store.Get(t.Context(), &requests[i])
+		require.Error(t, getErr)
+		assert.Equal(t, state.BulkGetResponse{Key: requests[i].Key, Error: getErr.Error()}, items[i])
+	}
+}
+
+func TestBulkGetBackendOutage(t *testing.T) {
+	s, client := setupMiniredis()
+	t.Cleanup(s.Close)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	store := newStateStore(logger.NewLogger("test"))
+	store.client = client
+	_, err := client.PingResult(t.Context())
+	require.NoError(t, err)
+	s.Close()
+
+	items, err := store.BulkGet(t.Context(), []state.GetRequest{{Key: "first"}, {Key: "second"}}, state.BulkGetOpts{})
+	require.ErrorContains(t, err, "redis bulk get failed")
+	assert.Empty(t, items)
+}
 
 func TestGetKeyVersion(t *testing.T) {
 	store := newStateStore(logger.NewLogger("test"))

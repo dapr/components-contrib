@@ -386,6 +386,12 @@ func (r *redisStreams) processMessage(msg redisMessageWrapper) error {
 // pollMessagesLoop calls `XReadGroup` for new messages and funnels them to the message channel
 // by calling `enqueueMessages`.
 func (r *redisStreams) pollNewMessagesLoop(ctx context.Context, stream string, handler pubsub.Handler) {
+	// A negative readTimeout disables the socket timeout. go-redis sends no BLOCK for a negative
+	// duration, which makes XREADGROUP non-blocking, so block for the default instead.
+	block := time.Duration(r.clientSettings.ReadTimeout)
+	if block < 0 {
+		block = rediscomponent.DefaultReadTimeout
+	}
 	for {
 		// Return on cancelation
 		if ctx.Err() != nil {
@@ -394,7 +400,7 @@ func (r *redisStreams) pollNewMessagesLoop(ctx context.Context, stream string, h
 
 		// Read messages
 		//nolint:gosec
-		streams, err := r.client.XReadGroupResult(ctx, r.clientSettings.ConsumerID, r.clientSettings.ConsumerID, []string{stream, ">"}, int64(r.clientSettings.QueueDepth), time.Duration(r.clientSettings.ReadTimeout))
+		streams, err := r.client.XReadGroupResult(ctx, r.clientSettings.ConsumerID, r.clientSettings.ConsumerID, []string{stream, ">"}, int64(r.clientSettings.QueueDepth), block)
 		if err != nil {
 			if !r.client.IsNilValueError(err) && err != context.Canceled {
 				if strings.Contains(err.Error(), "NOGROUP") {

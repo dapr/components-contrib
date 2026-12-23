@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -315,6 +316,46 @@ func TestPollNewMessagesLoopWhenXReadGroupResultReturnsRedisNil(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("pollNewMessagesLoop did not exit after context cancel")
 	}
+}
+
+// TestPollNewMessagesLoopBlocksWithNegativeReadTimeout checks that readTimeout "-1" (no socket
+// timeout) still makes XREADGROUP block, instead of an idle subscription polling in a tight loop.
+func TestPollNewMessagesLoopBlocksWithNegativeReadTimeout(t *testing.T) {
+	srv := miniredis.RunT(t)
+	log := logger.NewLogger("test")
+	client, settings, err := commonredis.ParseClientFromProperties(map[string]string{
+		"redisHost":   srv.Addr(),
+		"readTimeout": "-1",
+	}, mdata.PubSubType, t.Context(), &log)
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	require.Negative(t, time.Duration(settings.ReadTimeout))
+
+	settings.ConsumerID = "group"
+	require.NoError(t, client.XGroupCreateMkStream(t.Context(), "stream", "group", "0"))
+	rs := &redisStreams{logger: log, client: client, clientSettings: settings}
+
+	before := srv.CommandCount()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		rs.pollNewMessagesLoop(ctx, "stream", func(context.Context, *pubsub.NewMessage) error { return nil })
+		close(done)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	calls := srv.CommandCount() - before
+	cancel()
+	// Closing the client ends the blocked XREADGROUP, which ignores ctx cancelation.
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pollNewMessagesLoop did not exit after context cancel")
+	}
+
+	// A blocking read stays in one XREADGROUP for the whole window (at most 2 if the window
+	// starts just as a call returns). A non-blocking read loops thousands of times.
+	assert.LessOrEqual(t, calls, 2, "XREADGROUP calls in 300ms of idle polling")
 }
 
 func generateRedisStreamTestData(messageCount int, data string, metadata string) []commonredis.RedisXMessage {

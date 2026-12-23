@@ -19,10 +19,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/stretchr/testify/assert"
@@ -31,6 +39,7 @@ import (
 	"github.com/dapr/components-contrib/binarystore"
 	"github.com/dapr/components-contrib/binarystore/internal/storetest"
 	"github.com/dapr/kit/logger"
+	"github.com/dapr/kit/ptr"
 )
 
 func newTestStore(client s3StoreClient, prefix string) *AWSS3 {
@@ -168,6 +177,34 @@ func TestParseMetadata(t *testing.T) {
 		require.ErrorContains(t, err, "partSize")
 	})
 
+	t.Run("serverSideEncryption with a KMS key", func(t *testing.T) {
+		m, err := parseMetadata(map[string]string{
+			"bucket":               "my-bucket",
+			"serverSideEncryption": "aws:kms",
+			"sseKmsKeyId":          testKMSKeyARN,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "aws:kms", m.ServerSideEncryption)
+		assert.Equal(t, testKMSKeyARN, m.SSEKMSKeyID)
+	})
+
+	t.Run("serverSideEncryption rejects an unknown algorithm", func(t *testing.T) {
+		_, err := parseMetadata(map[string]string{"bucket": "my-bucket", "serverSideEncryption": "kms"})
+		require.ErrorContains(t, err, "serverSideEncryption")
+	})
+
+	t.Run("sseKmsKeyId requires a KMS algorithm", func(t *testing.T) {
+		_, err := parseMetadata(map[string]string{"bucket": "my-bucket", "sseKmsKeyId": testKMSKeyARN})
+		require.ErrorContains(t, err, "sseKmsKeyId")
+
+		_, err = parseMetadata(map[string]string{
+			"bucket":               "my-bucket",
+			"serverSideEncryption": "AES256",
+			"sseKmsKeyId":          testKMSKeyARN,
+		})
+		require.ErrorContains(t, err, "sseKmsKeyId")
+	})
+
 	t.Run("disableSSL adds an http scheme", func(t *testing.T) {
 		m, err := parseMetadata(map[string]string{
 			"bucket":     "my-bucket",
@@ -194,6 +231,123 @@ func TestGetComponentMetadata(t *testing.T) {
 	require.NotNil(t, md)
 	assert.Contains(t, md, "bucket")
 	assert.Contains(t, md, "prefix")
+}
+
+// --- server-side encryption ---
+
+const (
+	headerServerSideEncryption = "X-Amz-Server-Side-Encryption"
+	headerSSEKMSKeyID          = "X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"
+	testKMSKeyARN              = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+)
+
+type recordedRequest struct {
+	method  string
+	query   url.Values
+	headers http.Header
+}
+
+// newRecordingS3Client returns an awsS3Client pointed at a fake endpoint that
+// accepts single and multipart uploads and records every request it receives.
+func newRecordingS3Client(t *testing.T, partSize int64) (*awsS3Client, func() []recordedRequest) {
+	t.Helper()
+	var mu sync.Mutex
+	var requests []recordedRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		//nolint:errcheck
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		requests = append(requests, recordedRequest{method: r.Method, query: r.URL.Query(), headers: r.Header.Clone()})
+		mu.Unlock()
+
+		switch {
+		case r.Method == http.MethodPut:
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			//nolint:errcheck
+			w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>key</Key><UploadId>upload-id</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploadId"):
+			w.Header().Set("Content-Type", "application/xml")
+			//nolint:errcheck
+			w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>key</Key><ETag>"etag"</ETag></CompleteMultipartUploadResult>`))
+		default:
+			http.Error(w, "unsupported request", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	s3Client := s3.NewFromConfig(aws.Config{
+		Region:       "us-east-1",
+		Credentials:  credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
+		BaseEndpoint: ptr.Of(srv.URL),
+	}, func(o *s3.Options) {
+		o.UsePathStyle = true
+	})
+
+	client := &awsS3Client{
+		bucket:   "test-bucket",
+		s3Client: s3Client,
+		tmClient: transfermanager.New(s3Client, func(o *transfermanager.Options) {
+			o.PartSizeBytes = partSize
+		}),
+	}
+
+	return client, func() []recordedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]recordedRequest(nil), requests...)
+	}
+}
+
+func TestPutObjectServerSideEncryption(t *testing.T) {
+	t.Run("sends no encryption headers by default", func(t *testing.T) {
+		client, requests := newRecordingS3Client(t, minPartSize)
+
+		require.NoError(t, client.putObject(t.Context(), "plain.bin", strings.NewReader("hello"), true))
+
+		recorded := requests()
+		require.Len(t, recorded, 1)
+		assert.Equal(t, http.MethodPut, recorded[0].method)
+		assert.Empty(t, recorded[0].headers.Get(headerServerSideEncryption))
+		assert.Empty(t, recorded[0].headers.Get(headerSSEKMSKeyID))
+	})
+
+	t.Run("sends the encryption headers on a single upload", func(t *testing.T) {
+		client, requests := newRecordingS3Client(t, minPartSize)
+		client.serverSideEncryption = tmtypes.ServerSideEncryptionAwsKms
+		client.sseKMSKeyID = testKMSKeyARN
+
+		require.NoError(t, client.putObject(t.Context(), "kms.bin", strings.NewReader("hello"), true))
+
+		recorded := requests()
+		require.Len(t, recorded, 1)
+		assert.Equal(t, http.MethodPut, recorded[0].method)
+		assert.Equal(t, "aws:kms", recorded[0].headers.Get(headerServerSideEncryption))
+		assert.Equal(t, testKMSKeyARN, recorded[0].headers.Get(headerSSEKMSKeyID))
+	})
+
+	t.Run("sends the encryption headers when starting a multipart upload", func(t *testing.T) {
+		client, requests := newRecordingS3Client(t, minPartSize)
+		client.serverSideEncryption = tmtypes.ServerSideEncryptionAwsKms
+		client.sseKMSKeyID = testKMSKeyARN
+
+		data := bytes.NewReader(make([]byte, minPartSize+1))
+		require.NoError(t, client.putObject(t.Context(), "large.bin", data, true))
+
+		var initiated bool
+		for _, r := range requests() {
+			if r.method != http.MethodPost || !r.query.Has("uploads") {
+				continue
+			}
+			initiated = true
+			assert.Equal(t, "aws:kms", r.headers.Get(headerServerSideEncryption))
+			assert.Equal(t, testKMSKeyARN, r.headers.Get(headerSSEKMSKeyID))
+		}
+		assert.True(t, initiated, "expected a CreateMultipartUpload request")
+	})
 }
 
 // --- error classification ---

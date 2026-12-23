@@ -69,8 +69,8 @@ func (q *Query) VisitEQ(f *query.EQ) (string, error) {
 }
 
 func (q *Query) VisitNEQ(f *query.NEQ) (string, error) {
-	// string:  @<key>:(<val>)
-	// numeric: @<key>:[<val> <val>]
+	// string:  -(@<key>:(<val>))
+	// numeric: -(@<key>:[<val> <val>])
 	alias, err := q.getAlias(f.Key)
 	if err != nil {
 		return "", err
@@ -78,11 +78,11 @@ func (q *Query) VisitNEQ(f *query.NEQ) (string, error) {
 
 	switch v := f.Val.(type) {
 	case string:
-		return fmt.Sprintf("@%s:(%s)", alias, v), nil
+		return fmt.Sprintf("-(@%s:(%s))", alias, v), nil
 	case float64, float32:
-		return fmt.Sprintf("@%s:[%f %f]", alias, v, v), nil
+		return fmt.Sprintf("-(@%s:[%f %f])", alias, v, v), nil
 	default:
-		return fmt.Sprintf("@%s:[%d %d]", alias, v, v), nil
+		return fmt.Sprintf("-(@%s:[%d %d])", alias, v, v), nil
 	}
 }
 
@@ -207,7 +207,7 @@ func (q *Query) visitFilters(op string, filters []query.Filter) (string, error) 
 			if str, err = q.VisitNEQ(f); err != nil {
 				return "", err
 			}
-			arr = append(arr, fmt.Sprintf("-(%s)", str))
+			arr = append(arr, str)
 		case *query.GT:
 			if str, err = q.VisitGT(f); err != nil {
 				return "", err

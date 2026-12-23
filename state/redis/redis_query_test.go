@@ -73,3 +73,31 @@ func TestRedisQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisQueryTopLevelNEQ(t *testing.T) {
+	tests := map[string]struct {
+		input string
+		query []interface{}
+	}{
+		"string": {
+			input: `{"filter": {"NEQ": {"state": "CA"}}}`,
+			query: []interface{}{"-(@state:(CA))"},
+		},
+		"numeric": {
+			input: `{"filter": {"NEQ": {"person.id": 123}}}`,
+			query: []interface{}{"-(@id:[123.000000 123.000000])"},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			var qq query.Query
+			require.NoError(t, json.Unmarshal([]byte(test.input), &qq))
+
+			q := &Query{
+				aliases: map[string]string{"person.id": "id", "state": "state"},
+			}
+			require.NoError(t, query.NewQueryBuilder(q).BuildQuery(&qq))
+			assert.Equal(t, test.query, q.query)
+		})
+	}
+}

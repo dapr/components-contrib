@@ -14,7 +14,14 @@ limitations under the License.
 package servicebus
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
+
+	azservicebus "github.com/Azure/azure-sdk-for-go/sdk/messaging/azservicebus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dapr/kit/logger"
 	"github.com/dapr/kit/ptr"
@@ -88,6 +95,65 @@ func TestNewSubscription(t *testing.T) {
 			if sub.requireSessions != tc.requireSessionsParam {
 				t.Errorf("Expected requireSessions to be %t but got %t", tc.requireSessionsParam, sub.requireSessions)
 			}
+		})
+	}
+}
+
+var errStopReceive = errors.New("stop receiving")
+
+// optionsRecorderReceiver records the options passed to ReceiveMessages and then ends the receive loop.
+type optionsRecorderReceiver struct {
+	Receiver
+
+	options *azservicebus.ReceiveMessagesOptions
+}
+
+func (r *optionsRecorderReceiver) ReceiveMessages(_ context.Context, _ int, options *azservicebus.ReceiveMessagesOptions) ([]*azservicebus.ReceivedMessage, error) {
+	r.options = options
+	return nil, errStopReceive
+}
+
+func (r *optionsRecorderReceiver) Close(context.Context) error {
+	return nil
+}
+
+func TestReceiveBlockingMaxBulkSubAwait(t *testing.T) {
+	testcases := []struct {
+		name     string
+		await    time.Duration
+		expected *azservicebus.ReceiveMessagesOptions
+	}{
+		{
+			name:     "configured",
+			await:    10 * time.Second,
+			expected: &azservicebus.ReceiveMessagesOptions{TimeAfterFirstMessage: 10 * time.Second},
+		},
+		{
+			name: "not configured uses the SDK default",
+		},
+		{
+			name:  "negative uses the SDK default",
+			await: -time.Second,
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := NewSubscription(
+				SubscriptionOptions{
+					MaxActiveMessages: 1000,
+					TimeoutInSec:      1,
+					MaxBulkSubCount:   ptr.Of(100),
+					MaxBulkSubAwait:   tc.await,
+					Entity:            "test",
+				},
+				logger.NewLogger("test"),
+			)
+			receiver := &optionsRecorderReceiver{}
+
+			err := sub.ReceiveBlocking(t.Context(), nil, receiver, nil, "test")
+
+			require.ErrorIs(t, err, errStopReceive)
+			assert.Equal(t, tc.expected, receiver.options)
 		})
 	}
 }

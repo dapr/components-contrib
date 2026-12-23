@@ -58,6 +58,7 @@ type rabbitmqMetadata struct {
 	Concurrency                        pubsub.ConcurrencyMode `mapstructure:"concurrency"`
 	DefaultQueueTTL                    *time.Duration         `mapstructure:"ttlInSeconds"`
 	PublishMessagePropertiesToMetadata bool                   `mapstructure:"publishMessagePropertiesToMetadata"`
+	EscapeHeaders                      bool                   `mapstructure:"escapeHeaders"`
 	PublishMetadataAsHeaders           bool                   `mapstructure:"publishMetadataAsHeaders"`
 	ExcludeHeaderMetaRegex             string                 `mapstructure:"excludeHeaderMetaRegex"`
 	excludeHeaderMetaRegex             *regexp.Regexp         `mapstructure:"-"`
@@ -94,6 +95,7 @@ const (
 	metadataHeartBeatKey                          = "heartBeat"
 	metadataQueueNameKey                          = "queueName"
 	metadataPublishMessagePropertiesToMetadataKey = "publishMessagePropertiesToMetadata"
+	metadataEscapeHeadersKey                      = "escapeHeaders"
 	metadataExcludeHeaderMetaRegexKey             = "excludeHeaderMetaRegex"
 
 	defaultReconnectWaitSeconds = 3
@@ -142,6 +144,7 @@ func createMetadata(pubSubMetadata pubsub.Metadata, log logger.Logger) (*rabbitm
 		SaslExternal:                       false,
 		HeartBeat:                          defaultHeartbeat,
 		PublishMessagePropertiesToMetadata: false,
+		EscapeHeaders:                      false,
 	}
 
 	// upgrade metadata

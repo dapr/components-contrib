@@ -1207,6 +1207,47 @@ func TestPublishMessagePropertiesToMetadataFlag(t *testing.T) {
 		assert.Equal(t, "customValue", receivedMsg.Metadata["metadata.customHeader"])
 	})
 
+	t.Run("escapeHeaders is true", func(t *testing.T) {
+		broker := newBroker()
+		pubsubRabbitMQ := newRabbitMQTest(broker)
+		metadata := pubsub.Metadata{Base: mdata.Base{
+			Properties: map[string]string{
+				metadataHostnameKey:                           "anyhost",
+				metadataConsumerIDKey:                         "consumer",
+				metadataPublishMessagePropertiesToMetadataKey: "true",
+				metadataEscapeHeadersKey:                      "true",
+			},
+		}}
+		err := pubsubRabbitMQ.Init(t.Context(), metadata)
+		require.NoError(t, err)
+
+		var receivedMsg *pubsub.NewMessage
+		processed := make(chan bool)
+		handler := func(ctx context.Context, msg *pubsub.NewMessage) error {
+			receivedMsg = msg
+			processed <- true
+			return nil
+		}
+
+		err = pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topicName}, handler)
+		require.NoError(t, err)
+
+		broker.buffer <- amqp.Delivery{
+			Body:        messageData,
+			ContentType: "application/json",
+			Headers: amqp.Table{
+				"note":      "a\r\nb",
+				"bad key:1": []byte("c\nd"),
+			},
+		}
+
+		<-processed
+		require.NotNil(t, receivedMsg)
+		assert.Equal(t, "application/json", receivedMsg.Metadata["metadata.contenttype"])
+		assert.Equal(t, "a%0D%0Ab", receivedMsg.Metadata["metadata.note"])
+		assert.Equal(t, "c%0Ad", receivedMsg.Metadata["metadata.bad+key%3A1"])
+	})
+
 	t.Run("flag is false", func(t *testing.T) {
 		broker := newBroker()
 		pubsubRabbitMQ := newRabbitMQTest(broker)

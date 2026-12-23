@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -954,7 +955,7 @@ func (r *rabbitMQ) handleMessage(ctx context.Context, d amqp.Delivery, topic str
 	}
 
 	if r.metadata.PublishMessagePropertiesToMetadata {
-		pubsubMsg.Metadata = addAMQPPropertiesToMetadata(d)
+		pubsubMsg.Metadata = addAMQPPropertiesToMetadata(d, r.metadata.EscapeHeaders)
 	}
 
 	err := handler(ctx, pubsubMsg)
@@ -1142,7 +1143,7 @@ func queueTypeValid(qType string) bool {
 }
 
 // Add this function to extract metadata from AMQP delivery
-func addAMQPPropertiesToMetadata(delivery amqp.Delivery) map[string]string {
+func addAMQPPropertiesToMetadata(delivery amqp.Delivery, escapeHeaders bool) map[string]string {
 	metadata := map[string]string{}
 
 	// Add message properties as metadata
@@ -1164,18 +1165,27 @@ func addAMQPPropertiesToMetadata(delivery amqp.Delivery) map[string]string {
 
 	// Add any custom headers
 	for k, v := range delivery.Headers {
-		metadataPrefixedKey := "metadata." + k
-		if v != nil {
-			switch value := v.(type) {
-			case string:
-				metadata[metadataPrefixedKey] = value
-			case []byte:
-				metadata[metadataPrefixedKey] = string(value)
-			default:
-				// Try to convert other types to string
-				metadata[metadataPrefixedKey] = fmt.Sprintf("%v", v)
-			}
+		if v == nil {
+			continue
 		}
+
+		var strVal string
+		switch value := v.(type) {
+		case string:
+			strVal = value
+		case []byte:
+			strVal = string(value)
+		default:
+			// Try to convert other types to string
+			strVal = fmt.Sprintf("%v", v)
+		}
+
+		key := k
+		if escapeHeaders {
+			key = url.QueryEscape(key)
+			strVal = url.QueryEscape(strVal)
+		}
+		metadata["metadata."+key] = strVal
 	}
 
 	return metadata

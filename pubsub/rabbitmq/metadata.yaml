@@ -271,6 +271,14 @@ metadata:
       Whether to publish AMQP message properties (headers, message ID, etc.) to the metadata.
     default: '"false"'
     example: '"true", "false"'
+  - name: escapeHeaders
+    type: bool
+    description: |
+      Enables URL escaping of AMQP message header keys and values when
+      publishMessagePropertiesToMetadata is true.
+      This allows forwarding headers with characters that are not valid in HTTP headers.
+    default: '"false"'
+    example: '"true", "false"'
   - name: publishMetadataAsHeaders
     type: bool
     description: |

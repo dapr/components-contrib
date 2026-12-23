@@ -335,11 +335,11 @@ func parseQueryResponsePost28(ret any) ([]state.QueryItem, bool, error) {
 		return nil, false, nil
 	}
 
-	var res []state.QueryItem
-	arr := aarr["results"].([]any)
-	if len(arr) == 0 {
+	arr, ok := aarr["results"].([]any)
+	if !ok {
 		return nil, false, errors.New("invalid output")
 	}
+	res := make([]state.QueryItem, 0, len(arr))
 	for i := range arr {
 		inner, ok := arr[i].(map[any]any)
 		if !ok {

@@ -526,3 +526,54 @@ func Test_buildARN_NonStandardPartition(t *testing.T) {
 	arn := ps.buildARN("sns", "myTopic")
 	r.Equal("arn:aws-cn:sns:cn-northwest-1:123456789012:myTopic", arn)
 }
+
+func Test_getMessageGroupID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("request metadata takes precedence", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+		ps := snsSqs{
+			id:       "id",
+			metadata: &snsSqsMetadata{FifoMessageGroupID: "component-mgi"},
+		}
+		mgi := ps.getMessageGroupID(&pubsub.PublishRequest{
+			PubsubName: "pubsub",
+			Topic:      "topic",
+			Metadata:   map[string]string{"messageGroupID": "request-mgi"},
+		})
+		r.NotNil(mgi)
+		r.Equal("request-mgi", *mgi)
+	})
+
+	t.Run("component metadata used when request metadata is empty", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+		ps := snsSqs{
+			id:       "id",
+			metadata: &snsSqsMetadata{FifoMessageGroupID: "component-mgi"},
+		}
+		mgi := ps.getMessageGroupID(&pubsub.PublishRequest{
+			PubsubName: "pubsub",
+			Topic:      "topic",
+			Metadata:   map[string]string{"messageGroupID": ""},
+		})
+		r.NotNil(mgi)
+		r.Equal("component-mgi", *mgi)
+	})
+
+	t.Run("generated fallback when nothing is set", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+		ps := snsSqs{
+			id:       "id",
+			metadata: &snsSqsMetadata{},
+		}
+		mgi := ps.getMessageGroupID(&pubsub.PublishRequest{
+			PubsubName: "pubsub",
+			Topic:      "topic",
+		})
+		r.NotNil(mgi)
+		r.Equal("id:pubsub:topic", *mgi)
+	})
+}

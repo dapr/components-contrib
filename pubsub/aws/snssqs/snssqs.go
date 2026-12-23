@@ -87,6 +87,10 @@ const (
 	maxAWSNameLength                      = 80
 	assetsManagementDefaultTimeoutSeconds = 5.0
 	awsAccountIDLength                    = 12
+
+	// metadataMessageGroupIDKey is the publish request metadata key that can be used
+	// to set the FIFO Message Group ID on a per-message basis.
+	metadataMessageGroupIDKey = "messageGroupID"
 )
 
 // NewSnsSqs - constructor for a new snssqs dapr component.
@@ -393,6 +397,10 @@ func (s *snsSqs) getOrCreateQueue(ctx context.Context, queueName string) (*sqsQu
 }
 
 func (s *snsSqs) getMessageGroupID(req *pubsub.PublishRequest) *string {
+	// a Message Group ID provided in the publish request metadata takes precedence.
+	if messageGroupID := req.Metadata[metadataMessageGroupIDKey]; messageGroupID != "" {
+		return &messageGroupID
+	}
 	if len(s.metadata.FifoMessageGroupID) > 0 {
 		return &s.metadata.FifoMessageGroupID
 	}

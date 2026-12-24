@@ -114,6 +114,11 @@ func TestUnquote(t *testing.T) {
 		{name: "int", args: args{data: []byte("42")}, wantRes: "42"},
 		{name: "bool", args: args{data: []byte("true")}, wantRes: "true"},
 		{name: "JSON-encoded array", args: args{data: []byte(`["ciao","mondo"]`)}, wantRes: `["ciao","mondo"]`},
+		{name: "large int", args: args{data: []byte("12345678901234567890")}, wantRes: "12345678901234567890"},
+		{name: "int above 2^53", args: args{data: []byte("9007199254740993")}, wantRes: "9007199254740993"},
+		{name: "decimal with trailing zero", args: args{data: []byte("1.50")}, wantRes: "1.50"},
+		{name: "exponent", args: args{data: []byte("1e3")}, wantRes: "1e3"},
+		{name: "null", args: args{data: []byte("null")}, wantRes: ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

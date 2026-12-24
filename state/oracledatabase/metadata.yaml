@@ -40,6 +40,15 @@ metadata:
       are clamped with a warning log.
     example: "100"
     default: "1000"
+  - name: cleanupInterval
+    type: duration
+    required: false
+    description: |
+      How often to delete expired rows. Set an interval of at least 1s to enable
+      cleanup. Sidecars coordinate through the DAPR_STATE_CLEANUP table.
+      Omit this setting or use a non-positive interval to disable cleanup.
+    example: "1h"
+    default: "0s"
   - name: maxOpenConns
     type: number
     required: false

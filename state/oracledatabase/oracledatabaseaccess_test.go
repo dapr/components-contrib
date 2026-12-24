@@ -23,9 +23,11 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/sijms/go-ora/v2/network"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1050,4 +1052,159 @@ func TestApplyConnectionPool_ZeroValuesSkipped(t *testing.T) {
 	stats := db.Stats()
 	assert.Equal(t, 0, stats.MaxOpenConnections,
 		"zero MaxOpenConns should leave Go default (unlimited)")
+}
+
+func TestCleanupIntervalMetadata(t *testing.T) {
+	store, _ := newMockStore(t)
+	assert.Contains(t, store.GetComponentMetadata(), "cleanupInterval")
+	_, err := parseMetadata(map[string]string{"cleanupInterval": "not-a-duration"})
+	require.Error(t, err)
+}
+
+func TestCleanupIntervalBounds(t *testing.T) {
+	for _, val := range []string{"1ns", "100ms", "999ms"} {
+		t.Run("reject="+val, func(t *testing.T) {
+			_, err := parseMetadata(map[string]string{"cleanupInterval": val})
+			require.ErrorContains(t, err, "cleanupInterval")
+		})
+	}
+	for _, val := range []string{"1", "1s", "1000ms"} {
+		meta, err := parseMetadata(map[string]string{"cleanupInterval": val})
+		require.NoError(t, err, val)
+		assert.Equal(t, time.Second, meta.CleanupInterval, val)
+	}
+}
+
+func TestCleanupDisabled(t *testing.T) {
+	for _, value := range []string{"", "0", "-1s"} {
+		t.Run("interval="+value, func(t *testing.T) {
+			store, mock := newMockStore(t)
+			dba := store.GetDBAccess()
+			props := map[string]string{}
+			if value != "" {
+				props["cleanupInterval"] = value
+			}
+			meta, err := parseMetadata(props)
+			require.NoError(t, err)
+			dba.metadata = meta
+			mock.ExpectQuery("SELECT 1 FROM state WHERE ROWNUM = 1").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+			require.NoError(t, dba.initTables(t.Context()))
+			assert.Nil(t, dba.gc)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestCleanupTableKey(t *testing.T) {
+	assert.Equal(t, "STATE", cleanupTableKey("state"))
+	assert.Equal(t, "STATE", cleanupTableKey("STATE"))
+	assert.Equal(t, "HR.ORDERS", cleanupTableKey("hr.Orders"))
+	assert.Equal(t, `"Orders"`, cleanupTableKey(`"Orders"`))
+	assert.NotEqual(t, cleanupTableKey(`"Orders"`), cleanupTableKey(`"orders"`))
+}
+
+func TestCleanupCoordinatesSidecars(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, mock := newMockStore(t)
+		dba := store.GetDBAccess()
+		meta, err := parseMetadata(map[string]string{"tableName": "orders", "cleanupInterval": "1s"})
+		require.NoError(t, err)
+		dba.metadata = meta
+		mock.ExpectQuery("SELECT 1 FROM orders").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+		mock.ExpectQuery("SELECT 1 FROM dapr_state_cleanup WHERE state_table = :1").WithArgs("ORDERS").
+			WillReturnError(&network.OracleError{ErrCode: 942})
+		mock.ExpectExec("CREATE TABLE dapr_state_cleanup").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("INSERT INTO dapr_state_cleanup").WithArgs("ORDERS").WillReturnResult(sqlmock.NewResult(0, 1))
+
+		// The shared collector subtracts a 100ms buffer from the one-second minimum.
+		const update = `UPDATE dapr_state_cleanup SET last_cleanup = SYSTIMESTAMP WHERE state_table = :1 ` +
+			`AND \(last_cleanup IS NULL OR last_cleanup <= SYSTIMESTAMP - NUMTODSINTERVAL\(900 / 1000, 'SECOND'\)\)`
+		// One tick wins the update. A second tick finds a recent cleanup by another sidecar.
+		mock.ExpectExec(update).WithArgs("ORDERS").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("DELETE FROM orders WHERE expiration_time <= SYSTIMESTAMP$").WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectExec(update).WithArgs("ORDERS").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectClose()
+
+		require.NoError(t, dba.initTables(t.Context()))
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		require.NoError(t, store.Close())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestCleanupConcurrentInit(t *testing.T) {
+	store, mock := newMockStore(t)
+	dba := store.GetDBAccess()
+	dba.metadata.CleanupInterval = time.Hour
+	mock.ExpectQuery("SELECT 1 FROM state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+	mock.ExpectQuery("SELECT 1 FROM dapr_state_cleanup WHERE state_table = :1").WillReturnError(&network.OracleError{ErrCode: 942})
+	mock.ExpectExec("CREATE TABLE dapr_state_cleanup").WillReturnError(&network.OracleError{ErrCode: 955})
+	mock.ExpectExec("INSERT INTO dapr_state_cleanup").WithArgs("STATE").WillReturnError(&network.OracleError{ErrCode: 1})
+	require.NoError(t, dba.initTables(t.Context()))
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	mock.ExpectExec("UPDATE dapr_state_cleanup").WithArgs("STATE").WillReturnResult(sqlmock.NewResult(0, 0))
+	require.NoError(t, dba.gc.CleanupExpired())
+	mock.ExpectClose()
+	require.NoError(t, store.Close())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCleanupExistingTable(t *testing.T) {
+	store, mock := newMockStore(t)
+	dba := store.GetDBAccess()
+	dba.metadata.CleanupInterval = time.Hour
+	mock.ExpectQuery("SELECT 1 FROM state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+	mock.ExpectQuery("SELECT 1 FROM dapr_state_cleanup").WithArgs("STATE").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
+	require.NoError(t, dba.initTables(t.Context()))
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	mock.ExpectExec("UPDATE dapr_state_cleanup").WillReturnError(errors.New("update failed"))
+	require.ErrorContains(t, dba.gc.CleanupExpired(), "update failed")
+	mock.ExpectExec("UPDATE dapr_state_cleanup").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("DELETE FROM state WHERE expiration_time <= SYSTIMESTAMP$").WillReturnError(errors.New("delete failed"))
+	require.ErrorContains(t, dba.gc.CleanupExpired(), "delete failed")
+	mock.ExpectClose()
+	require.NoError(t, store.Close())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCleanupInitError(t *testing.T) {
+	store, mock := newMockStore(t)
+	dba := store.GetDBAccess()
+	dba.metadata.CleanupInterval = time.Hour
+	mock.ExpectQuery("SELECT 1 FROM state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+	mock.ExpectQuery("SELECT 1 FROM dapr_state_cleanup").WithArgs("STATE").
+		WillReturnRows(sqlmock.NewRows([]string{"1"}))
+	mock.ExpectExec("INSERT INTO dapr_state_cleanup").WillReturnError(errors.New("insert failed"))
+	require.ErrorContains(t, dba.initTables(t.Context()), "insert failed")
+	assert.Nil(t, dba.gc)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCleanupCloseCancelsDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, mock := newMockStore(t)
+		dba := store.GetDBAccess()
+		dba.metadata.CleanupInterval = time.Minute
+		mock.ExpectQuery("SELECT 1 FROM state").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+		mock.ExpectQuery("SELECT 1 FROM dapr_state_cleanup").WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
+		mock.ExpectExec("UPDATE dapr_state_cleanup").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("DELETE FROM state").WillDelayFor(time.Hour).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectClose()
+
+		require.NoError(t, dba.initTables(t.Context()))
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		start := time.Now()
+		require.NoError(t, store.Close())
+		assert.Zero(t, time.Since(start), "Close should cancel the active cleanup without waiting for its timeout")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

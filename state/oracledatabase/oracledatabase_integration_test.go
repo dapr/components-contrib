@@ -496,13 +496,24 @@ func testCleanupExpired(t *testing.T, meta state.Metadata) {
 		assert.NoError(t, err)
 	}()
 
-	for _, key := range []string{"expired", "future", "permanent"} {
-		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: key, Value: randomJSON()}))
+	setTTL := func(key, ttl string) {
+		t.Helper()
+		require.NoError(t, store.Set(t.Context(), &state.SetRequest{
+			Key: key, Value: randomJSON(), Metadata: map[string]string{"ttlInSeconds": ttl},
+		}))
 	}
-	_, err := dba.db.ExecContext(t.Context(), "UPDATE "+table+` SET expiration_time =
-		CASE key WHEN 'expired' THEN SYSTIMESTAMP - INTERVAL '1' SECOND
-		WHEN 'future' THEN SYSTIMESTAMP + INTERVAL '1' HOUR END`)
-	require.NoError(t, err)
+	waitForExpiry := func(key string) {
+		t.Helper()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			resp, err := store.Get(t.Context(), &state.GetRequest{Key: key})
+			require.NoError(c, err)
+			assert.Nil(c, resp.Data)
+		}, 10*time.Second, 100*time.Millisecond)
+	}
+	require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: "permanent", Value: randomJSON()}))
+	setTTL("future", "3600")
+	setTTL("expired", "1")
+	waitForExpiry("expired")
 	require.NoError(t, dba.gc.CleanupExpired())
 
 	// Query the underlying table directly. Get would also hide an expired
@@ -518,12 +529,8 @@ func testCleanupExpired(t *testing.T, meta state.Metadata) {
 
 	// Expire a second row after the first sweep. A fresh sidecar using the
 	// same unquoted table in uppercase must honor the first sidecar's timestamp.
-	result, err := dba.db.ExecContext(t.Context(), "UPDATE "+table+
-		" SET expiration_time = SYSTIMESTAMP - INTERVAL '1' SECOND WHERE key = 'future'")
-	require.NoError(t, err)
-	count, err := result.RowsAffected()
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
+	setTTL("future", "1")
+	waitForExpiry("future")
 
 	meta.Properties["tableName"] = strings.ToUpper(table)
 	other := NewOracleDatabaseStateStore(logger.NewLogger("test"))

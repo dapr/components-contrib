@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	commonsql "github.com/dapr/components-contrib/common/component/sql"
 	"github.com/dapr/components-contrib/state"
 	stateutils "github.com/dapr/components-contrib/state/utils"
 	"github.com/dapr/kit/logger"
@@ -58,6 +59,7 @@ type oracleDatabaseAccess struct {
 	logger           logger.Logger
 	metadata         oracleDatabaseMetadata
 	db               *sql.DB
+	gc               commonsql.GarbageCollector
 	connectionString string
 }
 
@@ -72,6 +74,9 @@ type oracleDatabaseMetadata struct {
 	// than or equal to 0 default to 1000; values above 1000 are clamped.
 	// See normalizeBulkGetChunkSize.
 	BulkGetChunkSize int `json:"bulkGetChunkSize" mapstructure:"bulkGetChunkSize"`
+
+	// CleanupInterval controls physical deletion of expired rows. Disabled by default.
+	CleanupInterval time.Duration `mapstructure:"cleanupInterval"`
 
 	// Connection pool options — map to database/sql setters.
 	// A zero value means "not provided"; the corresponding setter is skipped
@@ -112,8 +117,15 @@ func parseMetadata(meta map[string]string) (oracleDatabaseMetadata, error) {
 	m := oracleDatabaseMetadata{
 		TableName: defaultTableName,
 	}
-	err := metadata.DecodeMetadata(meta, &m)
-	return m, err
+	if err := metadata.DecodeMetadata(meta, &m); err != nil {
+		return m, err
+	}
+	// The shared collector subtracts 100ms from the interval when checking
+	// the last cleanup. Keep a positive coordination window across sidecars.
+	if m.CleanupInterval > 0 && m.CleanupInterval < time.Second {
+		return m, errors.New("cleanupInterval must be at least 1s when enabled")
+	}
+	return m, nil
 }
 
 // normalizeBulkGetChunkSize applies defaults and clamping to the configured
@@ -189,7 +201,7 @@ func (o *oracleDatabaseAccess) Init(ctx context.Context, metadata state.Metadata
 
 	o.db = db
 
-	if err = o.ensureStateTable(o.metadata.TableName); err != nil {
+	if err = o.initTables(ctx); err != nil {
 		_ = o.db.Close()
 		o.db = nil
 		return err
@@ -667,12 +679,79 @@ func (o *oracleDatabaseAccess) ExecuteMulti(parentCtx context.Context, reqs []st
 	return tx.Commit()
 }
 
-// Close implements io.Closer.
-func (o *oracleDatabaseAccess) Close() error {
-	if o.db != nil {
-		return o.db.Close()
+func (o *oracleDatabaseAccess) initTables(ctx context.Context) error {
+	if err := o.ensureStateTable(o.metadata.TableName); err != nil {
+		return err
 	}
-	return nil
+	if o.metadata.CleanupInterval <= 0 {
+		return nil
+	}
+	key := cleanupTableKey(o.metadata.TableName)
+	if err := o.ensureCleanupRow(ctx, key); err != nil {
+		return fmt.Errorf("initializing state cleanup: %w", err)
+	}
+
+	var err error
+	o.gc, err = commonsql.ScheduleGarbageCollector(commonsql.GCOptions{
+		Logger: o.logger,
+		UpdateLastCleanupQuery: func(intervalMS any) (string, any) {
+			// Only the sidecar that advances this timestamp will issue the DELETE.
+			return fmt.Sprintf(`UPDATE dapr_state_cleanup SET last_cleanup = SYSTIMESTAMP
+				WHERE state_table = :1 AND (last_cleanup IS NULL OR
+				last_cleanup <= SYSTIMESTAMP - NUMTODSINTERVAL(%d / 1000, 'SECOND'))`, intervalMS), key
+		},
+		DeleteExpiredValuesQuery: "DELETE FROM " + o.metadata.TableName + " WHERE expiration_time <= SYSTIMESTAMP",
+		CleanupInterval:          o.metadata.CleanupInterval,
+		DB:                       commonsql.AdaptDatabaseSQLConn(o.db),
+	})
+	return err
+}
+
+// Oracle folds unquoted names to uppercase. Keep the spelling of quoted
+// identifiers and leave the table reference used in SQL unchanged.
+func cleanupTableKey(table string) string {
+	table = strings.TrimSpace(table)
+	if strings.ContainsRune(table, '"') {
+		return table
+	}
+	return strings.ToUpper(table)
+}
+
+// Keep one timestamp per state table outside the application key space.
+func (o *oracleDatabaseAccess) ensureCleanupRow(ctx context.Context, key string) error {
+	const findRow = "SELECT 1 FROM dapr_state_cleanup WHERE state_table = :1"
+	var exists int
+	err := o.db.QueryRowContext(ctx, findRow, key).Scan(&exists)
+	var oracleErr *network.OracleError
+	if errors.As(err, &oracleErr) && oracleErr.ErrCode == 942 { // ORA-00942: table does not exist
+		_, err = o.db.ExecContext(ctx, `CREATE TABLE dapr_state_cleanup (
+			state_table VARCHAR2(512) PRIMARY KEY,
+			last_cleanup TIMESTAMP WITH TIME ZONE NULL)`)
+		// Another sidecar may have created the table after our lookup.
+		if err != nil && (!errors.As(err, &oracleErr) || oracleErr.ErrCode != 955) {
+			return err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	_, err = o.db.ExecContext(ctx, "INSERT INTO dapr_state_cleanup (state_table) VALUES (:1)", key)
+	if errors.As(err, &oracleErr) && oracleErr.ErrCode == 1 { // Another sidecar inserted the same primary key.
+		return nil
+	}
+	return err
+}
+
+// Close implements io.Closer. Stop cleanup before closing its database.
+func (o *oracleDatabaseAccess) Close() error {
+	var err error
+	if o.gc != nil {
+		err = o.gc.Close()
+	}
+	if o.db != nil {
+		return errors.Join(err, o.db.Close())
+	}
+	return err
 }
 
 func (o *oracleDatabaseAccess) ensureStateTable(stateTableName string) error {

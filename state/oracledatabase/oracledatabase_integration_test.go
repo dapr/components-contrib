@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +75,10 @@ func TestOracleDatabaseIntegration(t *testing.T) {
 	if initerror := ods.Init(t.Context(), metadata); initerror != nil {
 		t.Fatal(initerror)
 	}
+
+	t.Run("Cleanup removes only expired rows", func(t *testing.T) {
+		testCleanupExpired(t, metadata)
+	})
 
 	t.Run("Create table succeeds", func(t *testing.T) {
 		testCreateTable(t, ods.(*OracleDatabase).GetDBAccess())
@@ -471,6 +477,63 @@ func setUpdatesTheUpdatedateField(t *testing.T, ods state.Store) {
 	assert.NotEmpty(t, updatedate.String)
 
 	deleteItem(t, ods, key, nil)
+}
+
+func testCleanupExpired(t *testing.T, meta state.Metadata) {
+	// Use a fresh table so the cleanup cannot affect other tests or be skipped
+	// due to an earlier run. Invoke it directly instead of waiting for a timer.
+	table := "ttl_" + randomKey()[:8]
+	meta.Properties = maps.Clone(meta.Properties)
+	meta.Properties["tableName"] = table
+	meta.Properties["cleanupInterval"] = "1h"
+	store := NewOracleDatabaseStateStore(logger.NewLogger("test"))
+	require.NoError(t, store.Init(t.Context(), meta))
+	defer func() { assert.NoError(t, store.Close()) }()
+	dba := store.(*OracleDatabase).GetDBAccess()
+	defer dropTable(t, dba.db, table)
+	defer func() {
+		_, err := dba.db.Exec("DELETE FROM dapr_state_cleanup WHERE state_table = :1", strings.ToUpper(table))
+		assert.NoError(t, err)
+	}()
+
+	for _, key := range []string{"expired", "future", "permanent"} {
+		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: key, Value: randomJSON()}))
+	}
+	_, err := dba.db.ExecContext(t.Context(), "UPDATE "+table+` SET expiration_time =
+		CASE key WHEN 'expired' THEN SYSTIMESTAMP - INTERVAL '1' SECOND
+		WHEN 'future' THEN SYSTIMESTAMP + INTERVAL '1' HOUR END`)
+	require.NoError(t, err)
+	require.NoError(t, dba.gc.CleanupExpired())
+
+	// Query the underlying table directly. Get would also hide an expired
+	// record that the collector had failed to delete.
+	checkRows := func() {
+		t.Helper()
+		var keys string
+		require.NoError(t, dba.db.QueryRowContext(t.Context(),
+			"SELECT LISTAGG(key, ',') WITHIN GROUP (ORDER BY key) FROM "+table).Scan(&keys))
+		require.Equal(t, "future,permanent", keys)
+	}
+	checkRows()
+
+	// Expire a second row after the first sweep. A fresh sidecar using the
+	// same unquoted table in uppercase must honor the first sidecar's timestamp.
+	result, err := dba.db.ExecContext(t.Context(), "UPDATE "+table+
+		" SET expiration_time = SYSTIMESTAMP - INTERVAL '1' SECOND WHERE key = 'future'")
+	require.NoError(t, err)
+	count, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+
+	meta.Properties["tableName"] = strings.ToUpper(table)
+	other := NewOracleDatabaseStateStore(logger.NewLogger("test"))
+	require.NoError(t, other.Init(t.Context(), meta))
+	defer func() { assert.NoError(t, other.Close()) }()
+	resp, err := other.Get(t.Context(), &state.GetRequest{Key: "future"})
+	require.NoError(t, err)
+	require.Nil(t, resp.Data)
+	require.NoError(t, other.(*OracleDatabase).GetDBAccess().gc.CleanupExpired())
+	checkRows()
 }
 
 // setTTLUpdatesExpiry proves that the expirydate is set when a TTL is passed for a key.

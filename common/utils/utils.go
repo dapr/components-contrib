@@ -18,7 +18,6 @@ import (
 	"strconv"
 
 	"github.com/google/uuid"
-	"github.com/spf13/cast"
 )
 
 // GetElemOrDefaultFromMap returns the value of a key from a map, or a default value
@@ -58,19 +57,12 @@ func GetIntValFromString(val string, defaultValue int) int {
 }
 
 // Unquote parses a request data that may be quoted due to JSON encoding, and removes the quotes.
+// Data that is not a JSON-encoded string (including numbers) is returned as-is.
 func Unquote(data []byte) (res string) {
-	var dataObj any
-	err := json.Unmarshal(data, &dataObj)
+	err := json.Unmarshal(data, &res)
 	if err != nil {
-		// If data can't be un-marshalled, keep as-is
+		// If data isn't a JSON-encoded string, keep as-is
 		res = string(data)
-	} else {
-		// Try casting to string
-		res, err = cast.ToStringE(dataObj)
-		if err != nil {
-			// If dataObj can't be cast to string, keep as-is
-			res = string(data)
-		}
 	}
 	return res
 }

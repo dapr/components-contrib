@@ -364,7 +364,11 @@ func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.U
 	if err != nil {
 		return fmt.Errorf("error acquiring connection: %w", err)
 	}
-	defer conn.Release()
+	defer func() {
+		// Close the connection, otherwise the next user of it still listens to the channel
+		_ = conn.Conn().Close(ctx)
+		conn.Release()
+	}()
 	if _, err = conn.Exec(ctx, command); err != nil {
 		return fmt.Errorf("error listening to channel: %w", err)
 	}
@@ -385,7 +389,12 @@ func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.U
 func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, req *configuration.SubscribeRequest, handler configuration.UpdateHandler, subscription string) error {
 	res, err := p.getItems(ctx, conn, &configuration.GetRequest{Keys: req.Keys})
 	if err != nil {
-		return err
+		if conn.Conn().IsClosed() {
+			return err
+		}
+		// New changes can still be received
+		p.logger.Errorf("changes may have been missed, failed to get the current configuration: %v", err)
+		return nil
 	}
 	if len(res.Items) == 0 {
 		return nil

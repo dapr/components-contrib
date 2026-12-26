@@ -26,6 +26,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -271,6 +272,7 @@ func TestSubscribeNotifyChannelPrecedence(t *testing.T) {
 }
 
 // fakePostgres is a server that supports LISTEN and has a configuration table with one item.
+// Reading the table fails if no value is set.
 type fakePostgres struct {
 	net.Listener
 	value     atomic.Value
@@ -325,6 +327,8 @@ func (f *fakePostgres) serve(c *fakePostgresConn) {
 		switch {
 		case isListen:
 			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("LISTEN")})
+		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.value.Load() == nil:
+			c.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InsufficientPrivilege, Message: "permission denied"})
 		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl"):
 			c.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
 				{Name: []byte("key"), DataTypeOID: pgtype.TextOID},
@@ -421,6 +425,44 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		requireEvent("v2")
 		conn.notify(t, "v3")
 		requireEvent("v3")
+	})
+
+	t.Run("receives new changes if the current values cannot be read", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, receive(t, server.listening).Close())
+		receive(t, server.listening).notify(t, "v1")
+		assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
+	})
+
+	t.Run("does not reuse the connection of a canceled subscription", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		handler := func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := store.Subscribe(ctx, req, handler)
+		require.NoError(t, err)
+		canceled := receive(t, server.listening)
+		canceled.notify(t, "v1")
+		receive(t, events)
+		cancel()
+		store.wg.Wait()
+
+		_, err = store.Subscribe(t.Context(), req, handler)
+		require.NoError(t, err)
+		assert.NotSame(t, canceled, receive(t, server.listening))
 	})
 
 	t.Run("stops retrying when the subscription is canceled", func(t *testing.T) {

@@ -371,13 +371,13 @@ func (p *ConfigurationStore) listen(ctx context.Context, keys []string, handler 
 	readBackOff := newResubscribeBackOff()
 	for missedChanges {
 		err = p.sendCurrentItems(ctx, conn, keys, handler, channel, subscription)
+		if err != nil && conn.Conn().IsClosed() {
+			return err
+		}
+		bo.Reset()
 		if err == nil {
-			bo.Reset()
 			p.logger.Infof("subscribed to channel %s again", channel)
 			break
-		}
-		if conn.Conn().IsClosed() {
-			return err
 		}
 
 		delay := readBackOff.NextBackOff()
@@ -415,15 +415,19 @@ func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool
 	}
 
 	// Notifications received by now can be older or newer than the items. Handle
-	// them first and skip the items of their keys, so no value is followed by an older one.
+	// them first and skip the items of their keys, unless an item has a higher version,
+	// so no value is followed by an older one.
 	var handlerErr error
 	queuedHandler := func(ctx context.Context, e *configuration.UpdateEvent) error {
 		if err := handler(ctx, e); err != nil {
 			handlerErr = err
 			return err
 		}
-		for key := range e.Items {
-			delete(res.Items, key)
+		for key, item := range e.Items {
+			current := res.Items[key]
+			if current != nil && getNumericVersion(current.Version) <= getNumericVersion(item.Version) {
+				delete(res.Items, key)
+			}
 		}
 		return nil
 	}

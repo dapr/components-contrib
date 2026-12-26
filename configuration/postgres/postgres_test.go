@@ -20,6 +20,7 @@ import (
 	"net"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -277,6 +278,7 @@ func TestSubscribeNotifyChannelPrecedence(t *testing.T) {
 type fakePostgres struct {
 	net.Listener
 	value     atomic.Value
+	version   atomic.Int32
 	listening chan *fakePostgresConn
 	// ignoreQuery makes the server stop responding when the table is read
 	ignoreQuery atomic.Bool
@@ -296,6 +298,7 @@ func newFakePostgres(t *testing.T) *fakePostgres {
 	t.Cleanup(func() { l.Close() })
 
 	f := &fakePostgres{Listener: l, listening: make(chan *fakePostgresConn, 10), changes: make(chan string, 10)}
+	f.version.Store(1)
 	go func() {
 		for {
 			conn, err := l.Accept()
@@ -350,7 +353,7 @@ func (f *fakePostgres) serve(c *fakePostgresConn) {
 				{Name: []byte("version"), DataTypeOID: pgtype.TextOID},
 				{Name: []byte("metadata"), DataTypeOID: pgtype.JSONOID},
 			}})
-			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(current), []byte("1"), []byte("{}")}})
+			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(current), []byte(strconv.Itoa(int(f.version.Load()))), []byte("{}")}})
 			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 		default:
 			c.Send(&pgproto3.EmptyQueryResponse{})
@@ -508,6 +511,24 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		}, 10*time.Second, 200*time.Millisecond)
 		assert.IsIncreasing(t, append([]string{"v0"}, values...))
 		assert.Equal(t, server.value.Load(), values[len(values)-1])
+	})
+
+	t.Run("sends the current value after a notification for an older version", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("new")
+		server.version.Store(2)
+		server.changes <- "old"
+		require.NoError(t, receive(t, server.listening).Close())
+		assert.Equal(t, "old", receive(t, events).Items["key1"].Value)
+		assert.Equal(t, "new", receive(t, events).Items["key1"].Value)
 	})
 
 	t.Run("subscribes again if the connection stops responding", func(t *testing.T) {

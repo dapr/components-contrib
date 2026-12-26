@@ -20,11 +20,16 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pashagolub/pgxmock/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -262,6 +267,181 @@ func TestSubscribeNotifyChannelPrecedence(t *testing.T) {
 			}, func(ctx context.Context, e *configuration.UpdateEvent) error { return nil })
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "notifyChannel must be set")
+	})
+}
+
+// fakePostgres is a server that supports LISTEN and has a configuration table with one item.
+type fakePostgres struct {
+	net.Listener
+	value     atomic.Value
+	listening chan *fakePostgresConn
+}
+
+type fakePostgresConn struct {
+	net.Conn
+	*pgproto3.Backend
+}
+
+func newFakePostgres(t *testing.T) *fakePostgres {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	f := &fakePostgres{Listener: l, listening: make(chan *fakePostgresConn, 10)}
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go f.serve(&fakePostgresConn{Conn: conn, Backend: pgproto3.NewBackend(conn, conn)})
+		}
+	}()
+	return f
+}
+
+func (f *fakePostgres) serve(c *fakePostgresConn) {
+	defer c.Close()
+	if _, err := c.ReceiveStartupMessage(); err != nil {
+		return
+	}
+	c.Send(&pgproto3.AuthenticationOk{})
+	c.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+	c.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+	c.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+
+	for c.Flush() == nil {
+		msg, err := c.Receive()
+		if err != nil {
+			return
+		}
+		query, ok := msg.(*pgproto3.Query)
+		if !ok {
+			return
+		}
+
+		isListen := strings.HasPrefix(query.String, "listen ")
+		switch {
+		case isListen:
+			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("LISTEN")})
+		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl"):
+			c.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+				{Name: []byte("key"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("value"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("version"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("metadata"), DataTypeOID: pgtype.JSONOID},
+			}})
+			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(f.value.Load().(string)), []byte("1"), []byte("{}")}})
+			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		default:
+			c.Send(&pgproto3.EmptyQueryResponse{})
+		}
+		c.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if isListen {
+			if c.Flush() != nil {
+				return
+			}
+			f.listening <- c
+		}
+	}
+}
+
+func (c *fakePostgresConn) notify(t *testing.T, value string) {
+	t.Helper()
+	msg := pgproto3.NotificationResponse{
+		Channel: "cfgchannel",
+		Payload: `{"data": {"key": "key1", "value": "` + value + `", "version": "1", "metadata": {}}}`,
+	}
+	buf, err := msg.Encode(nil)
+	require.NoError(t, err)
+	_, err = c.Write(buf)
+	require.NoError(t, err)
+}
+
+func (f *fakePostgres) newStore(t *testing.T) *ConfigurationStore {
+	t.Helper()
+	config, err := pgxpool.ParseConfig("postgres://user@" + f.Addr().String() + "/db?sslmode=disable&pool_max_conns=1")
+	require.NoError(t, err)
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	client, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+
+	store := &ConfigurationStore{
+		metadata:            metadata{ConfigTable: "cfgtbl", NotifyChannel: "cfgchannel"},
+		client:              client,
+		logger:              logger.NewLogger("test"),
+		ActiveSubscriptions: make(map[string]*subscription),
+	}
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out")
+		panic("unreachable")
+	}
+}
+
+func TestSubscribeAfterConnectionLoss(t *testing.T) {
+	req := &configuration.SubscribeRequest{Keys: []string{"key1"}}
+
+	t.Run("subscribes again and sends missed changes", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		id, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		requireEvent := func(value string) {
+			t.Helper()
+			e := receive(t, events)
+			assert.Equal(t, id, e.ID)
+			require.Contains(t, e.Items, "key1")
+			assert.Equal(t, value, e.Items["key1"].Value)
+		}
+
+		conn := receive(t, server.listening)
+		conn.notify(t, "v1")
+		requireEvent("v1")
+
+		// Changed while the subscription is not connected
+		server.value.Store("v2")
+		require.NoError(t, conn.Close())
+
+		conn = receive(t, server.listening)
+		requireEvent("v2")
+		conn.notify(t, "v3")
+		requireEvent("v3")
+	})
+
+	t.Run("stops retrying when the subscription is canceled", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := store.Subscribe(ctx, req, func(context.Context, *configuration.UpdateEvent) error { return nil })
+		require.NoError(t, err)
+
+		conn := receive(t, server.listening)
+		require.NoError(t, server.Close())
+		require.NoError(t, conn.Close())
+		cancel()
+
+		stopped := make(chan struct{})
+		go func() {
+			store.wg.Wait()
+			close(stopped)
+		}()
+		receive(t, stopped)
 	})
 }
 

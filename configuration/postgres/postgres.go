@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -62,6 +63,11 @@ type subscription struct {
 	keys    []string
 }
 
+// querier is implemented by both the connection pool and a single connection.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 type pgResponse struct {
 	key  string
 	item *configuration.Item
@@ -71,6 +77,8 @@ const (
 	payloadDataKey      = "data"
 	QueryTableExists    = "SELECT EXISTS (SELECT FROM pg_tables where tablename = $1)"
 	maxIdentifierLength = 64 // https://www.postgresql.org/docs/current/limits.html
+
+	maxResubscribeInterval = 30 * time.Second
 )
 
 var (
@@ -213,12 +221,16 @@ func (p *ConfigurationStore) Get(ctx context.Context, req *configuration.GetRequ
 		p.logger.Error(err)
 		return nil, err
 	}
+	return p.getItems(ctx, p.client, req)
+}
+
+func (p *ConfigurationStore) getItems(ctx context.Context, db querier, req *configuration.GetRequest) (*configuration.GetResponse, error) {
 	query, params, err := buildQuery(req, p.metadata.ConfigTable)
 	if err != nil {
 		p.logger.Error(err)
 		return nil, fmt.Errorf("error in configuration store query: '%w' ", err)
 	}
-	rows, err := p.client.Query(ctx, query, params...)
+	rows, err := db.Query(ctx, query, params...)
 	if err != nil {
 		// If no rows exist, return an empty response, otherwise return the error.
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -310,27 +322,79 @@ func (p *ConfigurationStore) Unsubscribe(ctx context.Context, req *configuration
 	return nil
 }
 
+// doSubscribe listens for notifications until ctx is canceled. If the connection
+// is lost it subscribes again, as the caller is not told about errors.
 func (p *ConfigurationStore) doSubscribe(ctx context.Context, req *configuration.SubscribeRequest, handler configuration.UpdateHandler, command string, channel string, subscription string) {
+	bo := backoff.NewExponentialBackOff(
+		backoff.WithMaxInterval(maxResubscribeInterval),
+		backoff.WithMaxElapsedTime(0),
+	)
+
+	// PostgreSQL does not keep notifications for a client that is not connected,
+	// so changes can only be missed before a retry.
+	onListening := func(*pgxpool.Conn) error { return nil }
+	for {
+		err := p.listen(ctx, handler, command, channel, subscription, onListening)
+		if ctx.Err() != nil {
+			return
+		}
+
+		delay := bo.NextBackOff()
+		p.logger.Errorf("subscription to channel %s failed, retrying in %s: %v", channel, delay, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+
+		onListening = func(conn *pgxpool.Conn) error {
+			if err := p.sendCurrentItems(ctx, conn, req, handler, subscription); err != nil {
+				return err
+			}
+			bo.Reset()
+			p.logger.Infof("subscribed to channel %s again", channel)
+			return nil
+		}
+	}
+}
+
+// listen subscribes to the channel and handles its notifications. It only returns on errors.
+func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.UpdateHandler, command string, channel string, subscription string, onListening func(*pgxpool.Conn) error) error {
 	conn, err := p.client.Acquire(ctx)
 	if err != nil {
-		p.logger.Errorf("error acquiring connection: %v", err)
-		return
+		return fmt.Errorf("error acquiring connection: %w", err)
 	}
 	defer conn.Release()
 	if _, err = conn.Exec(ctx, command); err != nil {
-		p.logger.Errorf("error listening to channel: %v", err)
-		return
+		return fmt.Errorf("error listening to channel: %w", err)
+	}
+	if err = onListening(conn); err != nil {
+		return err
 	}
 	for {
 		notification, err := conn.Conn().WaitForNotification(ctx)
 		if err != nil {
-			if !pgconn.Timeout(err) && !errors.Is(err, context.Canceled) {
-				p.logger.Errorf("error waiting for notification: %v", err)
-			}
-			return
+			return fmt.Errorf("error waiting for notification: %w", err)
 		}
 		p.handleSubscribedChange(ctx, handler, notification, channel, subscription)
 	}
+}
+
+// sendCurrentItems sends the current value of the subscribed keys to the handler.
+// It uses the connection of the subscription, because the pool may have no other one left.
+func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, req *configuration.SubscribeRequest, handler configuration.UpdateHandler, subscription string) error {
+	res, err := p.getItems(ctx, conn, &configuration.GetRequest{Keys: req.Keys})
+	if err != nil {
+		return err
+	}
+	if len(res.Items) == 0 {
+		return nil
+	}
+	err = handler(ctx, &configuration.UpdateEvent{Items: res.Items, ID: subscription})
+	if err != nil {
+		p.logger.Errorf("failed to call notify event handler : %v", err)
+	}
+	return nil
 }
 
 func (p *ConfigurationStore) handleSubscribedChange(ctx context.Context, handler configuration.UpdateHandler, msg *pgconn.Notification, channel string, subscriptionID string) {

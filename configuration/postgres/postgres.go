@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -387,14 +388,17 @@ func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.U
 // sendCurrentItems sends the current value of the subscribed keys to the handler.
 // It uses the connection of the subscription, because the pool may have no other one left.
 func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, req *configuration.SubscribeRequest, handler configuration.UpdateHandler, subscription string) error {
-	res, err := p.getItems(ctx, conn, &configuration.GetRequest{Keys: req.Keys})
-	if err != nil {
-		if conn.Conn().IsClosed() {
-			return err
-		}
-		// New changes can still be received
+	queryCtx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
+	defer cancel()
+	res, err := p.getItems(queryCtx, conn, &configuration.GetRequest{Keys: req.Keys})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.InsufficientPrivilege {
+		// A retry would fail too, but new changes can still be received
 		p.logger.Errorf("changes may have been missed, failed to get the current configuration: %v", err)
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	if len(res.Items) == 0 {
 		return nil

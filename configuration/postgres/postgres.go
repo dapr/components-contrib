@@ -79,6 +79,7 @@ const (
 	maxIdentifierLength = 64 // https://www.postgresql.org/docs/current/limits.html
 
 	maxResubscribeInterval = 30 * time.Second
+	maxCurrentItemsReads   = 5
 )
 
 var (
@@ -287,7 +288,7 @@ func (p *ConfigurationStore) Subscribe(ctx context.Context, req *configuration.S
 	return p.subscribeToChannel(ctx, notifyChannel, req, handler)
 }
 
-func (p *ConfigurationStore) Unsubscribe(ctx context.Context, req *configuration.UnsubscribeRequest) error {
+func (p *ConfigurationStore) Unsubscribe(_ context.Context, req *configuration.UnsubscribeRequest) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
@@ -298,26 +299,14 @@ func (p *ConfigurationStore) Unsubscribe(ctx context.Context, req *configuration
 	p.configLock.Lock()
 	defer p.configLock.Unlock()
 
-	sub := p.ActiveSubscriptions[req.ID]
-	if sub == nil {
+	if p.ActiveSubscriptions[req.ID] == nil {
 		return fmt.Errorf("unable to find subscription with ID : %v", req.ID)
 	}
+	delete(p.ActiveSubscriptions, req.ID)
 
+	// This also closes the connection of the subscription, so there is no need to unlisten
 	if cancelContext, ok := p.cancelMap.Load(req.ID); ok {
 		cancelContext.(context.CancelFunc)()
-	}
-
-	pgChannel := "UNLISTEN " + sub.channel
-	conn, err := p.client.Acquire(ctx)
-	if err != nil {
-		p.logger.Error("error acquiring connection:", err)
-		return fmt.Errorf("error acquiring connection: %w ", err)
-	}
-	defer conn.Release()
-	_, err = conn.Exec(ctx, pgChannel)
-	if err != nil {
-		p.logger.Error("error un-listening to channel:", err)
-		return fmt.Errorf("error un-listening to channel: %w", err)
 	}
 	return nil
 }
@@ -367,20 +356,22 @@ func (p *ConfigurationStore) listen(ctx context.Context, keys []string, handler 
 		_ = conn.Conn().Close(ctx)
 		conn.Release()
 	}()
-	if _, err = conn.Exec(ctx, command); err != nil {
+	setupCtx, cancelSetup := context.WithTimeout(ctx, p.metadata.Timeout)
+	defer cancelSetup()
+	if _, err = conn.Exec(setupCtx, command); err != nil {
 		return fmt.Errorf("error listening to channel: %w", err)
 	}
 
 	if missedChanges {
 		// The deadline of a context would close the connection
-		_, err = conn.Exec(ctx, "SET statement_timeout TO "+strconv.FormatInt(p.metadata.Timeout.Milliseconds(), 10))
+		_, err = conn.Exec(setupCtx, "SET statement_timeout TO "+strconv.FormatInt(p.metadata.Timeout.Milliseconds(), 10))
 		if err != nil {
 			return fmt.Errorf("error setting statement timeout: %w", err)
 		}
 	}
 	readBackOff := newResubscribeBackOff()
 	for missedChanges {
-		err = p.sendCurrentItems(ctx, conn, keys, handler, subscription)
+		err = p.sendCurrentItems(ctx, conn, keys, handler, channel, subscription)
 		if err == nil {
 			bo.Reset()
 			p.logger.Infof("subscribed to channel %s again", channel)
@@ -413,17 +404,46 @@ func (p *ConfigurationStore) handleNotifications(waitCtx context.Context, ctx co
 	}
 }
 
+// handleQueuedNotifications handles the notifications that were already received.
+// It returns false if there were none.
+func (p *ConfigurationStore) handleQueuedNotifications(ctx context.Context, conn *pgxpool.Conn, handler configuration.UpdateHandler, channel string, subscription string) bool {
+	doneCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	handled := false
+	for {
+		// Queued notifications are returned even if the context is done
+		notification, err := conn.Conn().WaitForNotification(doneCtx)
+		if err != nil {
+			return handled
+		}
+		p.handleSubscribedChange(ctx, handler, notification, channel, subscription)
+		handled = true
+	}
+}
+
 // sendCurrentItems sends the current value of the subscribed keys to the handler.
 // It uses the connection of the subscription, because the pool may have no other one left.
-func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, keys []string, handler configuration.UpdateHandler, subscription string) error {
-	res, err := p.getItems(ctx, conn, &configuration.GetRequest{Keys: keys})
-	if err != nil {
-		return err
+func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, keys []string, handler configuration.UpdateHandler, channel string, subscription string) error {
+	var res *configuration.GetResponse
+	for range maxCurrentItemsReads {
+		// PostgreSQL stops the query after the timeout, unless the connection doesn't respond
+		queryCtx, cancel := context.WithTimeout(ctx, 2*p.metadata.Timeout)
+		var err error
+		res, err = p.getItems(queryCtx, conn, &configuration.GetRequest{Keys: keys})
+		cancel()
+		if err != nil {
+			return err
+		}
+		// Notifications received by now can be older than the items. Handle them
+		// first, and read again as they can also be newer.
+		if !p.handleQueuedNotifications(ctx, conn, handler, channel, subscription) {
+			break
+		}
 	}
 	if len(res.Items) == 0 {
 		return nil
 	}
-	err = handler(ctx, &configuration.UpdateEvent{Items: res.Items, ID: subscription})
+	err := handler(ctx, &configuration.UpdateEvent{Items: res.Items, ID: subscription})
 	if err != nil {
 		return fmt.Errorf("failed to call notify event handler: %w", err)
 	}

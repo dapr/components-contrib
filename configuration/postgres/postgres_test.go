@@ -15,6 +15,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -445,6 +446,26 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		server.value.Store("v2")
 		assert.Equal(t, "v2", receive(t, events).Items["key1"].Value)
 		assert.Empty(t, server.listening)
+	})
+
+	t.Run("sends the current values again if the handler fails", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		calls := make(chan string, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			calls <- e.Items["key1"].Value
+			if len(calls) == 1 {
+				return errors.New("failed")
+			}
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("v1")
+		require.NoError(t, receive(t, server.listening).Close())
+		require.Eventually(t, func() bool { return len(calls) == 2 }, 10*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "v1", <-calls)
+		assert.Equal(t, "v1", <-calls)
 	})
 
 	t.Run("does not reuse the connection of a canceled subscription", func(t *testing.T) {

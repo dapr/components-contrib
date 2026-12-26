@@ -15,16 +15,24 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pashagolub/pgxmock/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -265,6 +273,326 @@ func TestSubscribeNotifyChannelPrecedence(t *testing.T) {
 	})
 }
 
+// fakePostgres is a server that supports LISTEN and has a configuration table with one item.
+// Reading the table is not allowed if no value is set.
+type fakePostgres struct {
+	net.Listener
+	value     atomic.Value
+	version   atomic.Int32
+	listening chan *fakePostgresConn
+	// ignoreQuery makes the server stop responding when the table is read
+	ignoreQuery atomic.Bool
+	// changes has values that are set while the table is read, one for each read
+	changes chan string
+}
+
+type fakePostgresConn struct {
+	net.Conn
+	*pgproto3.Backend
+}
+
+func newFakePostgres(t *testing.T) *fakePostgres {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	f := &fakePostgres{Listener: l, listening: make(chan *fakePostgresConn, 10), changes: make(chan string, 10)}
+	f.version.Store(1)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go f.serve(&fakePostgresConn{Conn: conn, Backend: pgproto3.NewBackend(conn, conn)})
+		}
+	}()
+	return f
+}
+
+func (f *fakePostgres) serve(c *fakePostgresConn) {
+	defer c.Close()
+	if _, err := c.ReceiveStartupMessage(); err != nil {
+		return
+	}
+	c.Send(&pgproto3.AuthenticationOk{})
+	c.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+	c.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+	c.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+
+	for c.Flush() == nil {
+		msg, err := c.Receive()
+		if err != nil {
+			return
+		}
+		query, ok := msg.(*pgproto3.Query)
+		if !ok {
+			return
+		}
+
+		isListen := strings.HasPrefix(query.String, "listen ")
+		switch {
+		case isListen:
+			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("LISTEN")})
+		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.ignoreQuery.CompareAndSwap(true, false):
+			_, _ = c.Receive()
+			return
+		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.value.Load() == nil:
+			c.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InsufficientPrivilege, Message: "permission denied"})
+		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl"):
+			current := f.value.Load().(string)
+			if len(f.changes) > 0 {
+				value := <-f.changes
+				f.value.Store(value)
+				c.Send(newNotification(value))
+			}
+			c.Send(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+				{Name: []byte("key"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("value"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("version"), DataTypeOID: pgtype.TextOID},
+				{Name: []byte("metadata"), DataTypeOID: pgtype.JSONOID},
+			}})
+			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(current), []byte(strconv.Itoa(int(f.version.Load()))), []byte("{}")}})
+			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+		default:
+			c.Send(&pgproto3.EmptyQueryResponse{})
+		}
+		c.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if isListen {
+			if c.Flush() != nil {
+				return
+			}
+			f.listening <- c
+		}
+	}
+}
+
+func newNotification(value string) *pgproto3.NotificationResponse {
+	return &pgproto3.NotificationResponse{
+		Channel: "cfgchannel",
+		Payload: `{"data": {"key": "key1", "value": "` + value + `", "version": "1", "metadata": {}}}`,
+	}
+}
+
+func (c *fakePostgresConn) notify(t *testing.T, value string) {
+	t.Helper()
+	buf, err := newNotification(value).Encode(nil)
+	require.NoError(t, err)
+	_, err = c.Write(buf)
+	require.NoError(t, err)
+}
+
+func (f *fakePostgres) newStore(t *testing.T) *ConfigurationStore {
+	t.Helper()
+	config, err := pgxpool.ParseConfig("postgres://user@" + f.Addr().String() + "/db?sslmode=disable&pool_max_conns=1")
+	require.NoError(t, err)
+	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	client, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+
+	store := &ConfigurationStore{
+		metadata:            metadata{ConfigTable: "cfgtbl", NotifyChannel: "cfgchannel", Timeout: defaultTimeout},
+		client:              client,
+		logger:              logger.NewLogger("test"),
+		ActiveSubscriptions: make(map[string]*subscription),
+	}
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "timed out")
+		panic("unreachable")
+	}
+}
+
+func TestSubscribeAfterConnectionLoss(t *testing.T) {
+	req := &configuration.SubscribeRequest{Keys: []string{"key1"}}
+
+	t.Run("subscribes again and sends missed changes", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		id, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		requireEvent := func(value string) {
+			t.Helper()
+			e := receive(t, events)
+			assert.Equal(t, id, e.ID)
+			require.Contains(t, e.Items, "key1")
+			assert.Equal(t, value, e.Items["key1"].Value)
+		}
+
+		conn := receive(t, server.listening)
+		conn.notify(t, "v1")
+		requireEvent("v1")
+
+		// Changed while the subscription is not connected
+		server.value.Store("v2")
+		require.NoError(t, conn.Close())
+
+		conn = receive(t, server.listening)
+		requireEvent("v2")
+		conn.notify(t, "v3")
+		requireEvent("v3")
+	})
+
+	t.Run("handles notifications while the current values cannot be read", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, receive(t, server.listening).Close())
+		receive(t, server.listening).notify(t, "v1")
+		assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
+
+		// The values are read again on the same connection
+		server.value.Store("v2")
+		assert.Equal(t, "v2", receive(t, events).Items["key1"].Value)
+		assert.Empty(t, server.listening)
+	})
+
+	t.Run("sends the current values again if the handler fails", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		calls := make(chan string, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			calls <- e.Items["key1"].Value
+			if len(calls) == 1 {
+				return errors.New("failed")
+			}
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("v1")
+		require.NoError(t, receive(t, server.listening).Close())
+		require.Eventually(t, func() bool { return len(calls) == 2 }, 10*time.Second, 10*time.Millisecond)
+		assert.Equal(t, "v1", <-calls)
+		assert.Equal(t, "v1", <-calls)
+	})
+
+	t.Run("does not send an older value after a newer one", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan string, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e.Items["key1"].Value
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("v0")
+		for _, value := range []string{"v1", "v2", "v3", "v4", "v5"} {
+			server.changes <- value
+		}
+		require.NoError(t, receive(t, server.listening).Close())
+		var values []string
+		require.Eventually(t, func() bool {
+			for len(events) > 0 {
+				values = append(values, <-events)
+			}
+			return len(values) > 0 && len(events) == 0
+		}, 10*time.Second, 200*time.Millisecond)
+		assert.IsIncreasing(t, append([]string{"v0"}, values...))
+		assert.Equal(t, server.value.Load(), values[len(values)-1])
+	})
+
+	t.Run("sends the current value after a notification for an older version", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("new")
+		server.version.Store(2)
+		server.changes <- "old"
+		require.NoError(t, receive(t, server.listening).Close())
+		assert.Equal(t, "old", receive(t, events).Items["key1"].Value)
+		assert.Equal(t, "new", receive(t, events).Items["key1"].Value)
+	})
+
+	t.Run("subscribes again if the connection stops responding", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		store.metadata.Timeout = 100 * time.Millisecond
+		events := make(chan *configuration.UpdateEvent, 10)
+		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		})
+		require.NoError(t, err)
+
+		server.value.Store("v1")
+		server.ignoreQuery.Store(true)
+		require.NoError(t, receive(t, server.listening).Close())
+		assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
+	})
+
+	t.Run("does not reuse the connection of a canceled subscription", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		events := make(chan *configuration.UpdateEvent, 10)
+		handler := func(_ context.Context, e *configuration.UpdateEvent) error {
+			events <- e
+			return nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := store.Subscribe(ctx, req, handler)
+		require.NoError(t, err)
+		canceled := receive(t, server.listening)
+		canceled.notify(t, "v1")
+		receive(t, events)
+		cancel()
+		store.wg.Wait()
+
+		_, err = store.Subscribe(t.Context(), req, handler)
+		require.NoError(t, err)
+		assert.NotSame(t, canceled, receive(t, server.listening))
+	})
+
+	t.Run("stops retrying when the subscription is canceled", func(t *testing.T) {
+		server := newFakePostgres(t)
+		store := server.newStore(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := store.Subscribe(ctx, req, func(context.Context, *configuration.UpdateEvent) error { return nil })
+		require.NoError(t, err)
+
+		conn := receive(t, server.listening)
+		require.NoError(t, server.Close())
+		require.NoError(t, conn.Close())
+		cancel()
+
+		stopped := make(chan struct{})
+		go func() {
+			store.wg.Wait()
+			close(stopped)
+		}()
+		receive(t, stopped)
+	})
+}
+
 func TestPostgresConfigurationWithIAM(t *testing.T) {
 	// testcontainers spins up Linux containers (moto, postgres) that rely on the
 	// bridge network driver. On Windows, Docker runs in Windows-container mode and
@@ -385,4 +713,30 @@ func TestPostgresConfigurationWithIAM(t *testing.T) {
 		err = store.Close()
 		require.NoError(t, err)
 	})
+}
+
+func TestUnsubscribeWithoutFreeConnection(t *testing.T) {
+	req := &configuration.SubscribeRequest{Keys: []string{"key1"}}
+	server := newFakePostgres(t)
+	store := server.newStore(t)
+	events := make(chan *configuration.UpdateEvent, 10)
+	handler := func(_ context.Context, e *configuration.UpdateEvent) error {
+		events <- e
+		return nil
+	}
+
+	// The first subscription uses the only connection of the pool
+	_, err := store.Subscribe(t.Context(), req, handler)
+	require.NoError(t, err)
+	conn := receive(t, server.listening)
+	id, err := store.Subscribe(t.Context(), req, handler)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, store.Unsubscribe(ctx, &configuration.UnsubscribeRequest{ID: id}))
+	require.Error(t, store.Unsubscribe(ctx, &configuration.UnsubscribeRequest{ID: id}))
+
+	conn.notify(t, "v1")
+	assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
 }

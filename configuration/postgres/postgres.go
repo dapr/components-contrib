@@ -30,7 +30,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
-	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -333,9 +332,9 @@ func (p *ConfigurationStore) doSubscribe(ctx context.Context, req *configuration
 
 	// PostgreSQL does not keep notifications for a client that is not connected,
 	// so changes can only be missed before a retry.
-	onListening := func(*pgxpool.Conn) error { return nil }
+	missedChanges := false
 	for {
-		err := p.listen(ctx, handler, command, channel, subscription, onListening)
+		err := p.listen(ctx, req, handler, command, channel, subscription, bo, missedChanges)
 		if ctx.Err() != nil {
 			return
 		}
@@ -347,20 +346,14 @@ func (p *ConfigurationStore) doSubscribe(ctx context.Context, req *configuration
 			return
 		case <-time.After(delay):
 		}
-
-		onListening = func(conn *pgxpool.Conn) error {
-			if err := p.sendCurrentItems(ctx, conn, req, handler, subscription); err != nil {
-				return err
-			}
-			bo.Reset()
-			p.logger.Infof("subscribed to channel %s again", channel)
-			return nil
-		}
+		missedChanges = true
 	}
 }
 
 // listen subscribes to the channel and handles its notifications. It only returns on errors.
-func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.UpdateHandler, command string, channel string, subscription string, onListening func(*pgxpool.Conn) error) error {
+// If changes were missed, it also sends the current items. When that fails, it tries again
+// later and keeps handling notifications in the meantime.
+func (p *ConfigurationStore) listen(ctx context.Context, req *configuration.SubscribeRequest, handler configuration.UpdateHandler, command string, channel string, subscription string, bo backoff.BackOff, missedChanges bool) error {
 	conn, err := p.client.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("error acquiring connection: %w", err)
@@ -373,11 +366,34 @@ func (p *ConfigurationStore) listen(ctx context.Context, handler configuration.U
 	if _, err = conn.Exec(ctx, command); err != nil {
 		return fmt.Errorf("error listening to channel: %w", err)
 	}
-	if err = onListening(conn); err != nil {
-		return err
+
+	for missedChanges {
+		err = p.sendCurrentItems(ctx, conn, req, handler, subscription)
+		if err == nil {
+			bo.Reset()
+			p.logger.Infof("subscribed to channel %s again", channel)
+			break
+		}
+		if conn.Conn().IsClosed() {
+			return err
+		}
+
+		delay := bo.NextBackOff()
+		p.logger.Errorf("changes on channel %s may have been missed, reading the current configuration again in %s: %v", channel, delay, err)
+		waitCtx, cancel := context.WithTimeout(ctx, delay)
+		err = p.handleNotifications(waitCtx, ctx, conn, handler, channel, subscription)
+		cancel()
+		if ctx.Err() != nil || conn.Conn().IsClosed() {
+			return err
+		}
 	}
+	return p.handleNotifications(ctx, ctx, conn, handler, channel, subscription)
+}
+
+// handleNotifications handles notifications until waitCtx is done or the connection fails.
+func (p *ConfigurationStore) handleNotifications(waitCtx context.Context, ctx context.Context, conn *pgxpool.Conn, handler configuration.UpdateHandler, channel string, subscription string) error {
 	for {
-		notification, err := conn.Conn().WaitForNotification(ctx)
+		notification, err := conn.Conn().WaitForNotification(waitCtx)
 		if err != nil {
 			return fmt.Errorf("error waiting for notification: %w", err)
 		}
@@ -391,12 +407,6 @@ func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool
 	queryCtx, cancel := context.WithTimeout(ctx, p.metadata.Timeout)
 	defer cancel()
 	res, err := p.getItems(queryCtx, conn, &configuration.GetRequest{Keys: req.Keys})
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.InsufficientPrivilege {
-		// A retry would fail too, but new changes can still be received
-		p.logger.Errorf("changes may have been missed, failed to get the current configuration: %v", err)
-		return nil
-	}
 	if err != nil {
 		return err
 	}

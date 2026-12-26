@@ -277,8 +277,6 @@ type fakePostgres struct {
 	net.Listener
 	value     atomic.Value
 	listening chan *fakePostgresConn
-	// cancelQuery makes the next read of the table fail
-	cancelQuery atomic.Bool
 }
 
 type fakePostgresConn struct {
@@ -329,8 +327,6 @@ func (f *fakePostgres) serve(c *fakePostgresConn) {
 		switch {
 		case isListen:
 			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("LISTEN")})
-		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.cancelQuery.CompareAndSwap(true, false):
-			c.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.QueryCanceled, Message: "canceling statement due to statement timeout"})
 		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.value.Load() == nil:
 			c.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InsufficientPrivilege, Message: "permission denied"})
 		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl"):
@@ -431,24 +427,7 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		requireEvent("v3")
 	})
 
-	t.Run("tries again if reading the current values fails", func(t *testing.T) {
-		server := newFakePostgres(t)
-		store := server.newStore(t)
-		events := make(chan *configuration.UpdateEvent, 10)
-		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
-			events <- e
-			return nil
-		})
-		require.NoError(t, err)
-
-		conn := receive(t, server.listening)
-		server.value.Store("v1")
-		server.cancelQuery.Store(true)
-		require.NoError(t, conn.Close())
-		assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
-	})
-
-	t.Run("receives new changes without permission to read the current values", func(t *testing.T) {
+	t.Run("handles notifications while the current values cannot be read", func(t *testing.T) {
 		server := newFakePostgres(t)
 		store := server.newStore(t)
 		events := make(chan *configuration.UpdateEvent, 10)
@@ -461,6 +440,11 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		require.NoError(t, receive(t, server.listening).Close())
 		receive(t, server.listening).notify(t, "v1")
 		assert.Equal(t, "v1", receive(t, events).Items["key1"].Value)
+
+		// The values are read again on the same connection
+		server.value.Store("v2")
+		assert.Equal(t, "v2", receive(t, events).Items["key1"].Value)
+		assert.Empty(t, server.listening)
 	})
 
 	t.Run("does not reuse the connection of a canceled subscription", func(t *testing.T) {

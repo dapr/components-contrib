@@ -280,7 +280,7 @@ type fakePostgres struct {
 	listening chan *fakePostgresConn
 	// ignoreQuery makes the server stop responding when the table is read
 	ignoreQuery atomic.Bool
-	// changes are made one after the other just before the table is read
+	// changes has values that are set while the table is read, one for each read
 	changes chan string
 }
 
@@ -338,7 +338,8 @@ func (f *fakePostgres) serve(c *fakePostgresConn) {
 		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl") && f.value.Load() == nil:
 			c.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: pgerrcode.InsufficientPrivilege, Message: "permission denied"})
 		case strings.HasPrefix(query.String, "SELECT * FROM cfgtbl"):
-			for len(f.changes) > 0 {
+			current := f.value.Load().(string)
+			if len(f.changes) > 0 {
 				value := <-f.changes
 				f.value.Store(value)
 				c.Send(newNotification(value))
@@ -349,7 +350,7 @@ func (f *fakePostgres) serve(c *fakePostgresConn) {
 				{Name: []byte("version"), DataTypeOID: pgtype.TextOID},
 				{Name: []byte("metadata"), DataTypeOID: pgtype.JSONOID},
 			}})
-			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(f.value.Load().(string)), []byte("1"), []byte("{}")}})
+			c.Send(&pgproto3.DataRow{Values: [][]byte{[]byte("key1"), []byte(current), []byte("1"), []byte("{}")}})
 			c.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 		default:
 			c.Send(&pgproto3.EmptyQueryResponse{})
@@ -483,23 +484,30 @@ func TestSubscribeAfterConnectionLoss(t *testing.T) {
 		assert.Equal(t, "v1", <-calls)
 	})
 
-	t.Run("does not send an older value after the current one", func(t *testing.T) {
+	t.Run("does not send an older value after a newer one", func(t *testing.T) {
 		server := newFakePostgres(t)
 		store := server.newStore(t)
-		events := make(chan *configuration.UpdateEvent, 10)
+		events := make(chan string, 10)
 		_, err := store.Subscribe(t.Context(), req, func(_ context.Context, e *configuration.UpdateEvent) error {
-			events <- e
+			events <- e.Items["key1"].Value
 			return nil
 		})
 		require.NoError(t, err)
 
 		server.value.Store("v0")
-		server.changes <- "v1"
-		server.changes <- "v2"
-		require.NoError(t, receive(t, server.listening).Close())
-		for _, value := range []string{"v1", "v2", "v2"} {
-			assert.Equal(t, value, receive(t, events).Items["key1"].Value)
+		for _, value := range []string{"v1", "v2", "v3", "v4", "v5"} {
+			server.changes <- value
 		}
+		require.NoError(t, receive(t, server.listening).Close())
+		var values []string
+		require.Eventually(t, func() bool {
+			for len(events) > 0 {
+				values = append(values, <-events)
+			}
+			return len(values) > 0 && len(events) == 0
+		}, 10*time.Second, 200*time.Millisecond)
+		assert.IsIncreasing(t, append([]string{"v0"}, values...))
+		assert.Equal(t, server.value.Load(), values[len(values)-1])
 	})
 
 	t.Run("subscribes again if the connection stops responding", func(t *testing.T) {

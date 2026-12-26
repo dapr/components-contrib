@@ -79,7 +79,6 @@ const (
 	maxIdentifierLength = 64 // https://www.postgresql.org/docs/current/limits.html
 
 	maxResubscribeInterval = 30 * time.Second
-	maxCurrentItemsReads   = 5
 )
 
 var (
@@ -404,48 +403,40 @@ func (p *ConfigurationStore) handleNotifications(waitCtx context.Context, ctx co
 	}
 }
 
-// handleQueuedNotifications handles the notifications that were already received.
-// It returns false if there were none.
-func (p *ConfigurationStore) handleQueuedNotifications(ctx context.Context, conn *pgxpool.Conn, handler configuration.UpdateHandler, channel string, subscription string) bool {
-	doneCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	handled := false
-	for {
-		// Queued notifications are returned even if the context is done
-		notification, err := conn.Conn().WaitForNotification(doneCtx)
-		if err != nil {
-			return handled
-		}
-		p.handleSubscribedChange(ctx, handler, notification, channel, subscription)
-		handled = true
-	}
-}
-
 // sendCurrentItems sends the current value of the subscribed keys to the handler.
 // It uses the connection of the subscription, because the pool may have no other one left.
 func (p *ConfigurationStore) sendCurrentItems(ctx context.Context, conn *pgxpool.Conn, keys []string, handler configuration.UpdateHandler, channel string, subscription string) error {
-	var res *configuration.GetResponse
-	for range maxCurrentItemsReads {
-		// PostgreSQL stops the query after the timeout, unless the connection doesn't respond
-		queryCtx, cancel := context.WithTimeout(ctx, 2*p.metadata.Timeout)
-		var err error
-		res, err = p.getItems(queryCtx, conn, &configuration.GetRequest{Keys: keys})
-		cancel()
-		if err != nil {
+	// PostgreSQL stops the query after the timeout, unless the connection doesn't respond
+	queryCtx, cancel := context.WithTimeout(ctx, 2*p.metadata.Timeout)
+	defer cancel()
+	res, err := p.getItems(queryCtx, conn, &configuration.GetRequest{Keys: keys})
+	if err != nil {
+		return err
+	}
+
+	// Notifications received by now can be older or newer than the items. Handle
+	// them first and skip the items of their keys, so no value is followed by an older one.
+	var handlerErr error
+	queuedHandler := func(ctx context.Context, e *configuration.UpdateEvent) error {
+		if err := handler(ctx, e); err != nil {
+			handlerErr = err
 			return err
 		}
-		// Notifications received by now can be older than the items. Handle them
-		// first, and read again as they can also be newer.
-		if !p.handleQueuedNotifications(ctx, conn, handler, channel, subscription) {
-			break
+		for key := range e.Items {
+			delete(res.Items, key)
 		}
-	}
-	if len(res.Items) == 0 {
 		return nil
 	}
-	err := handler(ctx, &configuration.UpdateEvent{Items: res.Items, ID: subscription})
-	if err != nil {
-		return fmt.Errorf("failed to call notify event handler: %w", err)
+	// Queued notifications are returned even if the context is done
+	doneCtx, cancelDone := context.WithCancel(ctx)
+	cancelDone()
+	_ = p.handleNotifications(doneCtx, ctx, conn, queuedHandler, channel, subscription)
+
+	if handlerErr == nil && len(res.Items) > 0 {
+		handlerErr = handler(ctx, &configuration.UpdateEvent{Items: res.Items, ID: subscription})
+	}
+	if handlerErr != nil {
+		return fmt.Errorf("failed to call notify event handler: %w", handlerErr)
 	}
 	return nil
 }

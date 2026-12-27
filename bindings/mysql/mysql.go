@@ -327,6 +327,9 @@ func (m *Mysql) jsonify(rows *sql.Rows) ([]byte, error) {
 		r := m.convert(columnTypes, values)
 		ret = append(ret, r)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error reading results: %w", err)
+	}
 
 	return json.Marshal(ret)
 }

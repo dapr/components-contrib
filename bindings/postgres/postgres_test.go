@@ -113,6 +113,13 @@ func TestPostgresIntegration(t *testing.T) {
 		assertResponse(t, res, err)
 	})
 
+	t.Run("Invoke select that fails after the first rows", func(t *testing.T) {
+		req.Operation = queryOperation
+		req.Metadata[commandSQLKey] = "SELECT 6 / (3 - i) FROM generate_series(1, 5) AS i"
+		_, err := b.Invoke(ctx, req)
+		require.ErrorContains(t, err, "division by zero")
+	})
+
 	t.Run("Invoke delete", func(t *testing.T) {
 		req.Operation = execOperation
 		req.Metadata[commandSQLKey] = testDelete

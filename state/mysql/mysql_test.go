@@ -938,3 +938,18 @@ func Test_KeysLike(t *testing.T) {
 	m, _ := mockDatabase(t)
 	var _ state.KeysLiker = m.mySQL
 }
+
+func TestBulkGetReturnsRowsError(t *testing.T) {
+	m, _ := mockDatabase(t)
+	defer m.mySQL.Close()
+
+	rowErr := errors.New("connection reset by peer")
+	m.mock1.ExpectQuery("SELECT id, value").WithArgs("a", "b").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "value", "eTag", "isbinary", "expiredate"}).
+			AddRow("a", []byte(`"a"`), "etag-a", false, "").
+			AddRow("b", []byte(`"b"`), "etag-b", false, "").
+			RowError(1, rowErr))
+
+	_, err := m.mySQL.BulkGet(t.Context(), []state.GetRequest{{Key: "a"}, {Key: "b"}}, state.BulkGetOpts{})
+	require.ErrorIs(t, err, rowErr)
+}

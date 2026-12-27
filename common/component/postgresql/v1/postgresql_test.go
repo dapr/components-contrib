@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	pgxmock "github.com/pashagolub/pgxmock/v2"
 	"github.com/stretchr/testify/require"
 
@@ -310,4 +311,18 @@ func randomKey() string {
 
 func randomJSON() *fakeItem {
 	return &fakeItem{Color: randomKey()}
+}
+
+func TestBulkGetReturnsRowsError(t *testing.T) {
+	m, _ := mockDatabase(t)
+	defer m.db.Close()
+
+	rowErr := errors.New("connection reset by peer")
+	m.db.ExpectQuery("SELECT").WithArgs([]string{"a", "b"}).WillReturnRows(
+		pgxmock.NewRows([]string{"key", "value", "isbinary", "etag", "expiredate"}).
+			AddRow("a", []byte(`"a"`), false, pgtype.Int8{Int64: 1, Valid: true}, pgtype.Timestamp{}).
+			RowError(1, rowErr))
+
+	_, err := m.pg.BulkGet(t.Context(), []state.GetRequest{{Key: "a"}, {Key: "b"}}, state.BulkGetOpts{})
+	require.ErrorIs(t, err, rowErr)
 }

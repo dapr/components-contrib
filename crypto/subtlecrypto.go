@@ -17,8 +17,9 @@ import (
 	"context"
 	"io"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 
+	_ "github.com/dapr/components-contrib/common/jwkcompat"
 	"github.com/dapr/components-contrib/metadata"
 )
 
@@ -53,16 +54,16 @@ type SubtleCrypto interface {
 		// Name (or name/version) of the key to use in the key vault
 		keyName string,
 		// Nonce / initialization vector
-		// Ignored with asymmetric ciphers
+		// Ignored with the RSA algorithms. Must be empty for the KEM algorithms.
 		nonce []byte,
 		// Associated Data when using AEAD ciphers
-		// Optional, can be nil
+		// Optional, can be nil. Must be empty for the KEM algorithms.
 		associatedData []byte,
 	) (
 		// Encrypted ciphertext
 		ciphertext []byte,
 		// Authentication tag
-		// This is nil when not using an authenticated cipher
+		// This is nil when not using an authenticated cipher, and for the KEM algorithms, whose ciphertext includes the tag.
 		tag []byte,
 		err error,
 	)
@@ -76,13 +77,13 @@ type SubtleCrypto interface {
 		// Name (or name/version) of the key to use in the key vault
 		keyName string,
 		// Nonce / initialization vector
-		// Ignored with asymmetric ciphers
+		// Ignored with the RSA algorithms. Must be empty for the KEM algorithms.
 		nonce []byte,
 		// Authentication tag
-		// Ignored when not using an authenticated cipher
+		// Ignored when not using an authenticated cipher. Must be empty for the KEM algorithms.
 		tag []byte,
 		// Associated Data when using AEAD ciphers
-		// Optional, can be nil
+		// Optional, can be nil. Must be empty for the KEM algorithms.
 		associatedData []byte,
 	) (
 		// Decrypted plaintext
@@ -99,16 +100,16 @@ type SubtleCrypto interface {
 		// Name (or name/version) of the key to use in the key vault
 		keyName string,
 		// Nonce / initialization vector
-		// Ignored with asymmetric ciphers
+		// Ignored with the RSA algorithms. Must be empty for the KEM algorithms.
 		nonce []byte,
 		// Associated Data when using AEAD ciphers
-		// Optional, can be nil
+		// Optional, can be nil. Must be empty for the KEM algorithms.
 		associatedData []byte,
 	) (
 		// Wrapped key
 		wrappedKey []byte,
 		// Authentication tag
-		// This is nil when not using an authenticated cipher
+		// This is nil when not using an authenticated cipher, and for the KEM algorithms, whose ciphertext includes the tag.
 		tag []byte,
 		err error,
 	)
@@ -123,13 +124,13 @@ type SubtleCrypto interface {
 		// Name (or name/version) of the key to use in the key vault
 		keyName string,
 		// Nonce / initialization vector
-		// Ignored with asymmetric ciphers
+		// Ignored with the RSA algorithms. Must be empty for the KEM algorithms.
 		nonce []byte,
 		// Authentication tag
-		// Ignored when not using an authenticated cipher
+		// Ignored when not using an authenticated cipher. Must be empty for the KEM algorithms.
 		tag []byte,
 		// Associated Data when using AEAD ciphers
-		// Optional, can be nil
+		// Optional, can be nil. Must be empty for the KEM algorithms.
 		associatedData []byte,
 	) (
 		// Plaintext key

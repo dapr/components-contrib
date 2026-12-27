@@ -58,6 +58,28 @@ This project aims to test the Kafka Pub/Sub component under various conditions.
     * **TODO** Publish various raw events
     * **TODO** App receives Kafka messages and verifies their binary encoding
 
+### Transactions tests (`TestKafkaTransactions`)
+
+These scenarios exercise the component API directly against the cluster (no sidecar), since they certify the component's transactional semantics.
+
+* Transactional bulk publish is atomic (`producerTransactionsEnabled`)
+    * A batch with an oversized entry fails as a whole: nothing becomes visible to read_committed consumers
+    * A valid batch commits and is fully visible
+* Consumer isolation level (`consumerIsolationLevel`)
+    * A record from an aborted transaction is delivered by a read_uncommitted component but never by a read_committed one
+* Consume-transform-produce (`consumerTransactionsEnabled`)
+    * The handler publishes an output carrying the delivery's `__txnToken` and fails twice before succeeding
+    * Exactly one output is visible to read_committed consumers; the aborted attempts' outputs stay hidden
+    * The input offset commits atomically with the output
+* Bulk subscribe is all-or-nothing
+    * Every attempt publishes an output into the batch transaction; a per-entry failure aborts the whole batch, outputs included, and the batch is redelivered
+    * Offsets and outputs commit only after the entire batch succeeds
+
+### Skipped tests
+
+* `TestKafkaExhaustedRetriesCommitOffset` — needs a daprd that returns `pubsub.ErrRetriesExhausted` (see components-contrib#4362). Re-enable after bumping `github.com/dapr/dapr` in `tests/certification/go.mod`.
+* `TestKafkaDlqErrorDetails` — needs daprd with the `PubsubDeadLetterErrorDetails` preview feature (dapr/dapr#11003 / #8519). Asserts that an app `DROP` response `message` is attached on the dead-letter publish through Kafka for both paths: CloudEvent `errordetails` extension, and rawPayload `errordetails` metadata (Kafka header → HTTP header). Loads `config-dlq-error-details.yaml` (not the shared `config.yaml`) so other Kafka cert tests stay unaffected. Re-enable after bumping `github.com/dapr/dapr` in `tests/certification/go.mod`. For a local check against a sibling checkout, temporarily add `replace github.com/dapr/dapr => ../../../dapr` to `tests/certification/go.mod` (do not commit the replace) and remove the `t.Skip` in the test.
+
 ## Running locally
 * Navigate to the `tests/certification/pubsub/kafka` folder
 * Run command:

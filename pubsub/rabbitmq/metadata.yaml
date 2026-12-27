@@ -140,14 +140,83 @@ metadata:
   - name: exchangeKind
     type: string
     description: |
-      Exchange kind of the rabbitmq exchange.
+      Exchange kind of the rabbitmq exchange. "x-consistent-hash" requires the
+      rabbitmq_consistent_hash_exchange plugin to be enabled on the broker; with
+      it, the "routingKey" publish metadata is the partition key and the
+      "routingKey" subscription metadata is the queue's single bucket weight.
+      When "exchangeDeclareMode" is "passive" any exchange kind the broker
+      supports is accepted, because the component does not declare the exchange
+      and RabbitMQ ignores the kind on a passive declare.
     default: '"fanout"'
     allowedValues:
       - "fanout"
       - "topic"
       - "direct"
       - "headers"
-    example: '"fanout","topic","direct","headers"'
+      - "x-consistent-hash"
+    example: '"fanout","topic","direct","headers","x-consistent-hash"'
+  - name: exchangeDeclareMode
+    type: string
+    description: |
+      How the component obtains the exchange for a topic. "declare" issues an
+      active AMQP exchange.declare, creating the exchange if it does not exist.
+      "passive" only asserts that the exchange already exists and never creates
+      or modifies it, which lets an external owner - such as the RabbitMQ Cluster
+      Kubernetes Topology Operator or Terraform - be the single source of truth
+      for the topology. This applies to the topic exchange only: the dead-letter
+      exchange is named after the consumer at runtime, so it follows
+      "queueDeclareMode" instead.
+    default: '"declare"'
+    allowedValues:
+      - "declare"
+      - "passive"
+    example: '"declare","passive"'
+  - name: queueDeclareMode
+    type: string
+    description: |
+      How the component obtains the queue for a subscription. "declare" creates
+      the queue, its dead-letter objects when "enableDeadLetter" is true, and
+      binds them to their exchanges. "passive" only asserts that the queue
+      already exists, and leaves its bindings and its dead-lettering to the
+      external owner; queue arguments such as "maxLen", "maxPriority" and
+      "queueType", and "enableDeadLetter" itself, are then the owner's
+      responsibility and are ignored by the component. Independent of
+      "exchangeDeclareMode": an operator-managed exchange is commonly paired with
+      queues the component still declares, because consumer queue names are only
+      known at runtime.
+    default: '"declare"'
+    allowedValues:
+      - "declare"
+      - "passive"
+    example: '"declare","passive"'
+  - name: queueType
+    type: string
+    description: |
+      Default queue type for all queues declared by the component, including
+      dead letter queues. A `queueType` set on subscription metadata takes
+      precedence for that subscription's queue; the dead letter queue is
+      declared as quorum only when this component-level field is "quorum",
+      so deployments that only set the subscription key keep their existing
+      classic dead letter queues. Quorum queues require `durable` to be
+      "true" and `deletedWhenUnused` to be "false", and do not support
+      `maxPriority`: a subscription whose queue type resolves to "quorum"
+      fails on either violation before anything is declared. Ignored when
+      `queueDeclareMode` is "passive".
+      RabbitMQ cannot change the type of an existing queue: changing this
+      value on a deployment with existing queues makes their redeclaration
+      fail (PRECONDITION_FAILED) and stops the affected subscriptions until
+      those queues are deleted or migrated.
+      Quorum queues on RabbitMQ 4 have a default delivery limit of 20: a
+      message that keeps being redelivered (for example with
+      `requeueInFailure` "true") is dead lettered after 20 attempts, or
+      dropped when `enableDeadLetter` is "false", whereas classic queues
+      redeliver without a limit. Set a higher delivery-limit policy on the
+      broker if needed.
+    default: '"classic"'
+    allowedValues:
+      - "classic"
+      - "quorum"
+    example: '"classic", "quorum"'
   - name: deliveryMode
     type: number
     description: |
@@ -202,3 +271,24 @@ metadata:
       Whether to publish AMQP message properties (headers, message ID, etc.) to the metadata.
     default: '"false"'
     example: '"true", "false"'
+  - name: publishMetadataAsHeaders
+    type: bool
+    description: |
+      Whether to set the publish request metadata as AMQP message headers, for example
+      to propagate traceparent, tracestate or custom headers to consumers and headers
+      exchanges. Keys that Dapr or the component consume themselves (rawPayload,
+      routingKey, ttl, ttlInSeconds, priority, contentType, messageID, correlationID,
+      type, pubsubName, CC, BCC and keys starting with "cloudevent."), empty values and
+      keys longer than 255 bytes are never set as headers. Publishing fails, without
+      retrying, if the headers do not fit in a frame of the size negotiated with the broker
+      (frame_max).
+    default: '"false"'
+    example: '"true", "false"'
+  - name: excludeHeaderMetaRegex
+    type: string
+    description: |
+      A regular expression matching publish request metadata keys that must not be
+      set as AMQP message headers when publishMetadataAsHeaders is true. The match
+      is case-sensitive: add (?i) to the expression to ignore case.
+    default: '""'
+    example: '"(?i)^x-internal-.*$"'

@@ -320,12 +320,10 @@ func (m *MySQL) ensureStateSchema(ctx context.Context) error {
 	}
 
 	// Build a connection string that contains the new schema name
-	// All MySQL connection strings must contain a / so split on it.
-	parts := strings.Split(m.connectionString, "/")
-
-	// Even if the connection string ends with a / parts will have two values
-	// with the second being an empty string.
-	m.connectionString = fmt.Sprintf("%s/%s%s", parts[0], m.schemaName, parts[1])
+	// All MySQL connection strings must contain a /. The database name follows the
+	// last one, as the password or a unix socket path can contain a / too.
+	sep := strings.LastIndex(m.connectionString, "/") + 1
+	m.connectionString = m.connectionString[:sep] + m.schemaName + m.connectionString[sep:]
 
 	// Close the connection we used to confirm and or create the schema
 	err = m.db.Close()

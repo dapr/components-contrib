@@ -67,8 +67,52 @@ type pgResponse struct {
 	item *configuration.Item
 }
 
+// notificationPayload is the payload that the trigger sends. The changed row is in the "data" field.
+type notificationPayload struct {
+	Data *struct {
+		Key      jsonString     `json:"key"`
+		Value    jsonString     `json:"value"`
+		Version  jsonString     `json:"version"`
+		Metadata stringMetadata `json:"metadata"`
+	} `json:"data"`
+}
+
+// jsonString is a string that can be read from any JSON value. Values that are not
+// a string are kept as JSON, for example 3 is read as "3". null is read as "".
+type jsonString string
+
+func (s *jsonString) UnmarshalJSON(data []byte) error {
+	switch {
+	case string(data) == "null":
+		*s = ""
+	case data[0] == '"':
+		return json.Unmarshal(data, (*string)(s))
+	default:
+		*s = jsonString(data)
+	}
+	return nil
+}
+
+// stringMetadata is the metadata of an item. The metadata column can have any JSON object.
+type stringMetadata map[string]string
+
+func (m *stringMetadata) UnmarshalJSON(data []byte) error {
+	var values map[string]jsonString
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	if values == nil {
+		*m = nil
+		return nil
+	}
+	*m = make(stringMetadata, len(values))
+	for k, v := range values {
+		(*m)[k] = string(v)
+	}
+	return nil
+}
+
 const (
-	payloadDataKey      = "data"
 	QueryTableExists    = "SELECT EXISTS (SELECT FROM pg_tables where tablename = $1)"
 	maxIdentifierLength = 64 // https://www.postgresql.org/docs/current/limits.html
 )
@@ -230,7 +274,7 @@ func (p *ConfigurationStore) Get(ctx context.Context, req *configuration.GetRequ
 		res := pgResponse{
 			item: new(configuration.Item),
 		}
-		if innerErr := row.Scan(&res.key, &res.item.Value, &res.item.Version, &res.item.Metadata); innerErr != nil {
+		if innerErr := row.Scan(&res.key, &res.item.Value, &res.item.Version, (*stringMetadata)(&res.item.Metadata)); innerErr != nil {
 			return pgResponse{}, fmt.Errorf("error in reading data from configuration store: '%w'", innerErr)
 		}
 		return res, nil
@@ -334,57 +378,39 @@ func (p *ConfigurationStore) doSubscribe(ctx context.Context, req *configuration
 }
 
 func (p *ConfigurationStore) handleSubscribedChange(ctx context.Context, handler configuration.UpdateHandler, msg *pgconn.Notification, channel string, subscriptionID string) {
-	payload := make(map[string]interface{})
+	var payload notificationPayload
 	err := json.Unmarshal([]byte(msg.Payload), &payload)
 	if err != nil {
 		p.logger.Errorf("error in unmarshal: %v", err)
 		return
 	}
-	var key, value, version string
-	m := make(map[string]string)
-	// trigger should encapsulate the row in "data" field in the notification
-	row := reflect.ValueOf(payload[payloadDataKey])
-	if row.Kind() == reflect.Map {
-		for _, k := range row.MapKeys() {
-			v := row.MapIndex(k)
-			strKey := k.Interface().(string)
-			switch strings.ToLower(strKey) {
-			case "key":
-				key = v.Interface().(string)
-				if yes := p.isSubscribed(subscriptionID, channel, key); !yes {
-					p.logger.Debugf("ignoring notification for %v", key)
-					return
-				}
-			case "value":
-				value = v.Interface().(string)
-			case "version":
-				version = v.Interface().(string)
-			case "metadata":
-				if v.Interface() == nil {
-					continue
-				}
-				a := v.Interface().(map[string]interface{})
-				for k, v := range a {
-					m[k] = v.(string)
-				}
-			}
-		}
-		e := &configuration.UpdateEvent{
-			Items: map[string]*configuration.Item{
-				key: {
-					Value:    value,
-					Version:  version,
-					Metadata: m,
-				},
-			},
-			ID: subscriptionID,
-		}
-		err = handler(ctx, e)
-		if err != nil {
-			p.logger.Errorf("failed to call notify event handler : %v", err)
-		}
-	} else {
+	row := payload.Data
+	if row == nil {
 		p.logger.Infof("unknown format of data received in notify event - '%s'", msg.Payload)
+		return
+	}
+	key := string(row.Key)
+	if !p.isSubscribed(subscriptionID, channel, key) {
+		p.logger.Debugf("ignoring notification for %v", key)
+		return
+	}
+	metadata := row.Metadata
+	if metadata == nil {
+		metadata = stringMetadata{}
+	}
+	e := &configuration.UpdateEvent{
+		Items: map[string]*configuration.Item{
+			key: {
+				Value:    string(row.Value),
+				Version:  string(row.Version),
+				Metadata: metadata,
+			},
+		},
+		ID: subscriptionID,
+	}
+	err = handler(ctx, e)
+	if err != nil {
+		p.logger.Errorf("failed to call notify event handler : %v", err)
 	}
 }
 

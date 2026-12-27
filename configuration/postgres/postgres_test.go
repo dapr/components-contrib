@@ -25,6 +25,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pashagolub/pgxmock/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -263,6 +265,91 @@ func TestSubscribeNotifyChannelPrecedence(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "notifyChannel must be set")
 	})
+}
+
+func TestHandleSubscribedChange(t *testing.T) {
+	row := func(metadata string) string {
+		return `{"table": "cfgtbl", "action": "UPDATE", "data": {"key": "key1", "value": "v1", "version": "2", "metadata": ` + metadata + `}}`
+	}
+	item := func(metadata map[string]string) *configuration.Item {
+		return &configuration.Item{Value: "v1", Version: "2", Metadata: metadata}
+	}
+	tests := map[string]struct {
+		payload string
+		want    *configuration.Item
+	}{
+		"metadata with strings": {
+			payload: row(`{"team": "shop"}`),
+			want:    item(map[string]string{"team": "shop"}),
+		},
+		"metadata with other types": {
+			payload: row(`{"team": "shop", "id": 12345678901234567890, "enabled": true, "owner": null, "tags": ["a", "b"]}`),
+			want: item(map[string]string{
+				"team": "shop", "id": "12345678901234567890", "enabled": "true", "owner": "", "tags": `["a", "b"]`,
+			}),
+		},
+		"no metadata": {
+			payload: row(`null`),
+			want:    item(map[string]string{}),
+		},
+		"value and version that are not strings": {
+			payload: `{"data": {"key": "key1", "value": 5, "version": 2, "metadata": {}}}`,
+			want:    &configuration.Item{Value: "5", Version: "2", Metadata: map[string]string{}},
+		},
+		"value and version that are null": {
+			payload: `{"data": {"key": "key1", "value": null, "version": null}}`,
+			want:    &configuration.Item{Metadata: map[string]string{}},
+		},
+		"upper case columns": {
+			payload: `{"data": {"KEY": "key1", "VALUE": "v1", "VERSION": "2", "METADATA": {"team": "shop"}}}`,
+			want:    item(map[string]string{"team": "shop"}),
+		},
+		"metadata that is not an object": {payload: row(`["a"]`)},
+		"another key":                    {payload: `{"data": {"key": "key2", "value": null, "metadata": {"id": 1}}}`},
+		"key that is null":               {payload: `{"data": {"key": null, "value": "v1"}}`},
+		"no data":                        {payload: `{"table": "cfgtbl"}`},
+		"data that is not an object":     {payload: `{"data": "key1"}`},
+		"not JSON":                       {payload: `key1`},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			store := &ConfigurationStore{
+				logger: logger.NewLogger("test"),
+				ActiveSubscriptions: map[string]*subscription{
+					"id1": {channel: "cfgchannel", keys: []string{"key1"}},
+				},
+			}
+			var got *configuration.UpdateEvent
+			handler := func(_ context.Context, e *configuration.UpdateEvent) error {
+				got = e
+				return nil
+			}
+			store.handleSubscribedChange(t.Context(), handler, &pgconn.Notification{Payload: tc.payload}, "cfgchannel", "id1")
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, "id1", got.ID)
+			assert.Equal(t, map[string]*configuration.Item{"key1": tc.want}, got.Items)
+		})
+	}
+}
+
+func TestScanMetadata(t *testing.T) {
+	scan := func(src []byte) (map[string]string, error) {
+		var metadata map[string]string
+		err := pgtype.NewMap().Scan(pgtype.JSONOID, pgtype.TextFormatCode, src, (*stringMetadata)(&metadata))
+		return metadata, err
+	}
+
+	metadata, err := scan([]byte(`{"team": "shop", "retries": 3, "enabled": true}`))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"team": "shop", "retries": "3", "enabled": "true"}, metadata)
+
+	metadata, err = scan(nil)
+	require.NoError(t, err)
+	assert.Nil(t, metadata)
 }
 
 func TestPostgresConfigurationWithIAM(t *testing.T) {

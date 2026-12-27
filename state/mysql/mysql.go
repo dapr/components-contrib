@@ -697,6 +697,7 @@ func (m *MySQL) BulkGet(parentCtx context.Context, req []state.GetRequest, _ sta
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	var n int
 	var expireTime *time.Time
@@ -720,6 +721,11 @@ func (m *MySQL) BulkGet(parentCtx context.Context, req []state.GetRequest, _ sta
 		}
 		res[n] = r
 		foundKeys[r.Key] = struct{}{}
+	}
+
+	// An error while reading the rows must not turn the unread keys into not-found ones
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
 
 	// Populate missing keys with empty values

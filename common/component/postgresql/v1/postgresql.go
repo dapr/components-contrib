@@ -340,6 +340,7 @@ func (p *PostgreSQL) BulkGet(parentCtx context.Context, req []state.GetRequest, 
 		}
 		return nil, err
 	}
+	defer rows.Close()
 
 	// Scan all rows
 	var n int
@@ -364,6 +365,11 @@ func (p *PostgreSQL) BulkGet(parentCtx context.Context, req []state.GetRequest, 
 		}
 		res[n] = r
 		foundKeys[r.Key] = struct{}{}
+	}
+
+	// An error while reading the rows must not turn the unread keys into not-found ones
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	// Populate missing keys with empty values

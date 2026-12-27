@@ -185,3 +185,18 @@ func mockDatabase(t *testing.T) (*Mysql, sqlmock.Sqlmock, error) {
 
 	return m, mock, err
 }
+
+func TestQueryReturnsRowsError(t *testing.T) {
+	m, mock, _ := mockDatabase(t)
+	defer m.Close()
+
+	rowErr := errors.New("connection reset by peer")
+	mock.ExpectQuery("SELECT \\* FROM foo").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "value"}).
+			AddRow(1, "value-1").
+			AddRow(2, "value-2").
+			RowError(1, rowErr))
+
+	_, err := m.query(t.Context(), "SELECT * FROM foo")
+	require.ErrorIs(t, err, rowErr)
+}

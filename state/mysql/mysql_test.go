@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -937,4 +938,31 @@ func TestValidIdentifier(t *testing.T) {
 func Test_KeysLike(t *testing.T) {
 	m, _ := mockDatabase(t)
 	var _ state.KeysLiker = m.mySQL
+}
+
+func TestEnsureStateSchemaKeepsSlashesInConnectionString(t *testing.T) {
+	tests := map[string]string{
+		"password":    "theUser:the/Password@tcp(localhost:3306)/?allowNativePasswords=true",
+		"unix socket": "theUser:thePassword@unix(/var/run/mysqld/mysqld.sock)/",
+	}
+	for name, connectionString := range tests {
+		t.Run(name, func(t *testing.T) {
+			expected, err := mysql.ParseDSN(connectionString)
+			require.NoError(t, err)
+			expected.DBName = "theSchema"
+
+			m, _ := mockDatabase(t)
+			defer m.mySQL.Close()
+			m.mySQL.schemaName = "theSchema"
+			m.mySQL.connectionString = connectionString
+			m.mock1.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+			m.mock1.ExpectClose()
+
+			require.NoError(t, m.mySQL.ensureStateSchema(t.Context()))
+
+			actual, err := mysql.ParseDSN(m.mySQL.connectionString)
+			require.NoError(t, err)
+			assert.Equal(t, expected.FormatDSN(), actual.FormatDSN())
+		})
+	}
 }

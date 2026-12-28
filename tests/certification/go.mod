@@ -9,7 +9,7 @@ require (
 	github.com/Azure/go-amqp v1.0.5
 	github.com/IBM/sarama v1.60.0
 	github.com/a8m/documentdb v1.3.0
-	github.com/apache/dubbo-go-hessian2 v1.11.5
+	github.com/apache/dubbo-go-hessian2 v1.13.4
 	github.com/apache/pulsar-client-go v0.18.0
 	github.com/apache/thrift v0.19.0
 	github.com/aws/aws-sdk-go-v2 v1.47.3

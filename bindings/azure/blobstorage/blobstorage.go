@@ -290,7 +290,7 @@ func (a *AzureBlobStorage) create(ctx context.Context, req *bindings.InvokeReque
 	uploadOptions := azblob.UploadBufferOptions{
 		Metadata:                storagecommon.SanitizeMetadata(a.logger, uploadMetadata),
 		HTTPHeaders:             &blobHTTPHeaders,
-		TransactionalContentMD5: blobHTTPHeaders.BlobContentMD5,
+		TransactionalContentMD5: blobHTTPHeaders.BlobContentMD5, //nolint:staticcheck // SA1019: TransactionalContentMD5 is deprecated. Kept to avoid a behavior change in a lint update.
 	}
 
 	_, err = blockBlobClient.UploadBuffer(ctx, req.Data, &uploadOptions)

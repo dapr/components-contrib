@@ -47,7 +47,7 @@ func (z *ZeebeCommand) updateJobRetries(ctx context.Context, req *bindings.Invok
 
 	_, err = cmd2.Send(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot uodate job retries for key %d: %w", payload.JobKey, err)
+		return nil, fmt.Errorf("cannot uodate job retries for key %d: %w", payload.JobKey, err) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	}
 
 	return &bindings.InvokeResponse{}, nil

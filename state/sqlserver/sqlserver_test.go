@@ -538,3 +538,5 @@ func TestSupportedFeatures(t *testing.T) {
 	assert.Equal(t, state.FeatureETag, actual[0])
 	assert.Equal(t, state.FeatureTransactional, actual[1])
 }
+
+var _ state.KeysLiker = (*SQLServer)(nil)

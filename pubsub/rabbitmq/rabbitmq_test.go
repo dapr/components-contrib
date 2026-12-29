@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -89,8 +90,9 @@ func TestPublishAndSubscribeWithPriorityQueue(t *testing.T) {
 	pubsubRabbitMQ := newRabbitMQTest(broker)
 	metadata := pubsub.Metadata{Base: mdata.Base{
 		Properties: map[string]string{
-			metadataHostnameKey:   "anyhost",
-			metadataConsumerIDKey: "consumer",
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataDeleteWhenUnusedKey: "false",
 		},
 	}}
 	err := pubsubRabbitMQ.Init(t.Context(), metadata)
@@ -161,6 +163,172 @@ func TestPublishAndSubscribeWithPriorityQueue(t *testing.T) {
 	<-processed
 	assert.Equal(t, 5, messageCount)
 	assert.Equal(t, "dummy data", lastMessage)
+}
+
+func TestComponentQueueType(t *testing.T) {
+	handler := func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}
+
+	subscribe := func(t *testing.T, componentProperties, subscribeMetadata map[string]string) *rabbitMQInMemoryBroker {
+		t.Helper()
+		broker := newBroker()
+		pubsubRabbitMQ := newRabbitMQTest(broker)
+		metadata := pubsub.Metadata{Base: mdata.Base{Properties: componentProperties}}
+		err := pubsubRabbitMQ.Init(t.Context(), metadata)
+		require.NoError(t, err)
+		err = pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "mytopic", Metadata: subscribeMetadata}, handler)
+		require.NoError(t, err)
+		return broker
+	}
+
+	t.Run("default is classic and dead letter queue keeps lazy mode", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+		}, nil)
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeClassic, mainArgs[amqp.QueueTypeArg])
+
+		dlqArgs := broker.declaredQueueArgs["dlq-consumer-mytopic"]
+		require.NotNil(t, dlqArgs)
+		assert.NotContains(t, dlqArgs, amqp.QueueTypeArg)
+		assert.Equal(t, queueModeLazy, dlqArgs[argQueueMode])
+	})
+
+	t.Run("component-level quorum applies to main queue and dead letter queue", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+			reqMetadataQueueTypeKey:     "quorum",
+			metadataDeleteWhenUnusedKey: "false",
+		}, nil)
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeQuorum, mainArgs[amqp.QueueTypeArg])
+
+		dlqArgs := broker.declaredQueueArgs["dlq-consumer-mytopic"]
+		require.NotNil(t, dlqArgs)
+		assert.Equal(t, amqp.QueueTypeQuorum, dlqArgs[amqp.QueueTypeArg])
+		assert.NotContains(t, dlqArgs, argQueueMode)
+	})
+
+	t.Run("subscription metadata overrides component-level queue type for the queue and its dead letter queue", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+			reqMetadataQueueTypeKey:     "quorum",
+			metadataDeleteWhenUnusedKey: "false",
+		}, map[string]string{
+			reqMetadataQueueTypeKey: "classic",
+		})
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeClassic, mainArgs[amqp.QueueTypeArg])
+
+		dlqArgs := broker.declaredQueueArgs["dlq-consumer-mytopic"]
+		require.NotNil(t, dlqArgs)
+		assert.NotContains(t, dlqArgs, amqp.QueueTypeArg)
+		assert.Equal(t, queueModeLazy, dlqArgs[argQueueMode])
+	})
+
+	t.Run("subscription-level quorum without component-level queueType keeps the dead letter queue classic", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+			metadataDeleteWhenUnusedKey: "false",
+		}, map[string]string{
+			reqMetadataQueueTypeKey: "quorum",
+		})
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeQuorum, mainArgs[amqp.QueueTypeArg])
+
+		dlqArgs := broker.declaredQueueArgs["dlq-consumer-mytopic"]
+		require.NotNil(t, dlqArgs)
+		assert.NotContains(t, dlqArgs, amqp.QueueTypeArg)
+		assert.Equal(t, queueModeLazy, dlqArgs[argQueueMode])
+	})
+
+	t.Run("component-level classic keeps the dead letter queue classic even when the subscription sets quorum", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+			reqMetadataQueueTypeKey:     "classic",
+			metadataDeleteWhenUnusedKey: "false",
+		}, map[string]string{
+			reqMetadataQueueTypeKey: "quorum",
+		})
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeQuorum, mainArgs[amqp.QueueTypeArg])
+
+		dlqArgs := broker.declaredQueueArgs["dlq-consumer-mytopic"]
+		require.NotNil(t, dlqArgs)
+		assert.NotContains(t, dlqArgs, amqp.QueueTypeArg)
+		assert.Equal(t, queueModeLazy, dlqArgs[argQueueMode])
+	})
+
+	t.Run("subscription-level queue type is case-insensitive", func(t *testing.T) {
+		broker := subscribe(t, map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataDeleteWhenUnusedKey: "false",
+		}, map[string]string{
+			reqMetadataQueueTypeKey: "Quorum",
+		})
+
+		mainArgs := broker.declaredQueueArgs["consumer-mytopic"]
+		require.NotNil(t, mainArgs)
+		assert.Equal(t, amqp.QueueTypeQuorum, mainArgs[amqp.QueueTypeArg])
+	})
+
+	t.Run("subscription-level quorum with deletedWhenUnused true fails before declaring anything", func(t *testing.T) {
+		broker := newBroker()
+		pubsubRabbitMQ := newRabbitMQTest(broker)
+		err := pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+		}}})
+		require.NoError(t, err)
+
+		err = pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "mytopic", Metadata: map[string]string{reqMetadataQueueTypeKey: "quorum"}}, handler)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), metadataDeleteWhenUnusedKey)
+		assert.NotContains(t, broker.declaredQueueArgs, "dlq-consumer-mytopic")
+		assert.NotContains(t, broker.declaredQueueArgs, "consumer-mytopic")
+	})
+
+	t.Run("maxPriority with a quorum queue fails before declaring dead letter objects", func(t *testing.T) {
+		broker := newBroker()
+		pubsubRabbitMQ := newRabbitMQTest(broker)
+		err := pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataHostnameKey:         "anyhost",
+			metadataConsumerIDKey:       "consumer",
+			metadataEnableDeadLetterKey: "true",
+			reqMetadataQueueTypeKey:     "quorum",
+			metadataDeleteWhenUnusedKey: "false",
+		}}})
+		require.NoError(t, err)
+
+		err = pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: "mytopic", Metadata: map[string]string{metadataMaxPriority: "5"}}, handler)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), metadataMaxPriority)
+		assert.NotContains(t, broker.declaredQueueArgs, "dlq-consumer-mytopic")
+		assert.NotContains(t, broker.declaredQueueArgs, "consumer-mytopic")
+	})
 }
 
 func TestConcurrencyMode(t *testing.T) {
@@ -478,10 +646,12 @@ func TestSubscribeReconnect(t *testing.T) {
 	assert.Equal(t, int32(4), broker.closeCount.Load())   // two counts for each connection closure - one for connection, one for channel
 }
 
-// mockAcknowledger tracks Ack/Nack calls on an amqp.Delivery for unit tests.
+// mockAcknowledger tracks Ack/Nack/Reject calls on an amqp.Delivery for unit tests.
 type mockAcknowledger struct {
-	nackCalled atomic.Bool
-	ackCalled  atomic.Bool
+	nackCalled   atomic.Bool
+	ackCalled    atomic.Bool
+	rejectCalled atomic.Bool
+	requeue      atomic.Bool
 }
 
 func (m *mockAcknowledger) Ack(_ uint64, _ bool) error {
@@ -489,12 +659,15 @@ func (m *mockAcknowledger) Ack(_ uint64, _ bool) error {
 	return nil
 }
 
-func (m *mockAcknowledger) Nack(_ uint64, _ bool, _ bool) error {
+func (m *mockAcknowledger) Nack(_ uint64, _ bool, requeue bool) error {
 	m.nackCalled.Store(true)
+	m.requeue.Store(requeue)
 	return nil
 }
 
-func (m *mockAcknowledger) Reject(_ uint64, _ bool) error {
+func (m *mockAcknowledger) Reject(_ uint64, requeue bool) error {
+	m.rejectCalled.Store(true)
+	m.requeue.Store(requeue)
 	return nil
 }
 
@@ -558,6 +731,45 @@ func TestHandleMessageSkipsNACKOnContextCanceled(t *testing.T) {
 	})
 }
 
+// TestHandleMessageRequeueInFailureUsesReject verifies that a failed delivery is requeued with basic.reject
+// rather than basic.nack. Since RabbitMQ 4.3, only basic.reject increments a quorum queue's delivery-count,
+// so with basic.nack the delivery-limit never applies and a poison message is redelivered forever.
+func TestHandleMessageRequeueInFailureUsesReject(t *testing.T) {
+	handler := func(_ context.Context, _ *pubsub.NewMessage) error {
+		return errors.New("processing error")
+	}
+
+	t.Run("requeueInFailure=true: Reject with requeue, no Nack", func(t *testing.T) {
+		r := &rabbitMQ{
+			logger:   logger.NewLogger("test"),
+			metadata: &rabbitmqMetadata{RequeueInFailure: true},
+		}
+		ack := &mockAcknowledger{}
+		d := amqp.Delivery{Acknowledger: ack, Body: []byte("test payload")}
+
+		_ = r.handleMessage(context.Background(), d, "topic", handler)
+		assert.True(t, ack.rejectCalled.Load(), "Reject must be called so RabbitMQ counts the failed delivery")
+		assert.True(t, ack.requeue.Load(), "the message must be requeued")
+		assert.False(t, ack.nackCalled.Load())
+		assert.False(t, ack.ackCalled.Load())
+	})
+
+	t.Run("requeueInFailure=false: Nack without requeue, no Reject", func(t *testing.T) {
+		r := &rabbitMQ{
+			logger:   logger.NewLogger("test"),
+			metadata: &rabbitmqMetadata{RequeueInFailure: false},
+		}
+		ack := &mockAcknowledger{}
+		d := amqp.Delivery{Acknowledger: ack, Body: []byte("test payload")}
+
+		_ = r.handleMessage(context.Background(), d, "topic", handler)
+		assert.True(t, ack.nackCalled.Load())
+		assert.False(t, ack.requeue.Load(), "the message must not be requeued")
+		assert.False(t, ack.rejectCalled.Load())
+		assert.False(t, ack.ackCalled.Load())
+	})
+}
+
 func createAMQPMessage(body []byte) amqp.Delivery {
 	return amqp.Delivery{Body: body}
 }
@@ -571,8 +783,10 @@ type declaredExchange struct {
 }
 
 type rabbitMQInMemoryBroker struct {
+	frameSize            int
 	buffer               chan amqp.Delivery
 	declaredQueues       []string
+	declaredQueueArgs    map[string]amqp.Table
 	declaredExchanges    []declaredExchange
 	boundRoutingKeys     []string
 	connectCount         atomic.Int32
@@ -624,6 +838,10 @@ func (r *rabbitMQInMemoryBroker) PublishWithDeferredConfirmWithContext(ctx conte
 
 func (r *rabbitMQInMemoryBroker) QueueDeclare(name string, durable bool, autoDelete bool, exclusive bool, noWait bool, args amqp.Table) (amqp.Queue, error) {
 	r.declaredQueues = append(r.declaredQueues, name)
+	if r.declaredQueueArgs == nil {
+		r.declaredQueueArgs = make(map[string]amqp.Table)
+	}
+	r.declaredQueueArgs[name] = args
 	return amqp.Queue{Name: name}, r.queueDeclareErr
 }
 
@@ -678,6 +896,10 @@ func (r *rabbitMQInMemoryBroker) ExchangeDeclarePassive(name string, kind string
 
 func (r *rabbitMQInMemoryBroker) Confirm(noWait bool) error {
 	return nil
+}
+
+func (r *rabbitMQInMemoryBroker) MaxFrameSize() int {
+	return r.frameSize
 }
 
 func (r *rabbitMQInMemoryBroker) Close() error {
@@ -761,6 +983,181 @@ func TestPublishMetadataProperties(t *testing.T) {
 	assert.Equal(t, "corr-789", broker.lastMsgMetadata.CorrelationId)
 	assert.Equal(t, "complete-type", broker.lastMsgMetadata.Type)
 	assert.Equal(t, "application/json", broker.lastMsgMetadata.ContentType)
+}
+
+// TestPublishMetadataPassedAsHeaders tests that request metadata is passed to the broker as AMQP headers
+func TestPublishMetadataPassedAsHeaders(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	metadata := pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:        "anyhost",
+			metadataConsumerIDKey:      "consumer",
+			"publishMetadataAsHeaders": "true",
+		},
+	}}
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
+
+	topic := "headerstest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	t.Run("custom metadata is set as headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+			Metadata: map[string]string{
+				"traceparent":        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+				"tracestate":         "vendor=abc",
+				"x-datadog-trace-id": "12345",
+				"x-custom":           "foo",
+				"messageID":          "msg-123",
+			},
+		})
+		require.NoError(t, err)
+
+		headers := broker.lastMsgMetadata.Headers
+		assert.Equal(t, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", headers["traceparent"])
+		assert.Equal(t, "vendor=abc", headers["tracestate"])
+		assert.Equal(t, "12345", headers["x-datadog-trace-id"])
+		assert.Equal(t, "foo", headers["x-custom"])
+
+		// Mapped properties are still set as AMQP properties
+		assert.Equal(t, "msg-123", broker.lastMsgMetadata.MessageId)
+	})
+
+	t.Run("control and mapped keys are not set as headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+			Metadata: map[string]string{
+				"rawPayload":    "true",
+				"routingKey":    "rk",
+				"ttlInSeconds":  "10",
+				"ttl":           "10",
+				"priority":      "1",
+				"contentType":   "application/json",
+				"messageID":     "msg-1",
+				"CorrelationID": "corr-1",
+				"type":          "t",
+				"x-custom":      "foo",
+			},
+		})
+		require.NoError(t, err)
+
+		assert.Equal(t, amqp.Table{"x-custom": "foo"}, broker.lastMsgMetadata.Headers)
+		assert.Equal(t, "msg-1", broker.lastMsgMetadata.MessageId)
+		assert.Equal(t, "corr-1", broker.lastMsgMetadata.CorrelationId)
+		assert.Equal(t, "application/json", broker.lastMsgMetadata.ContentType)
+	})
+
+	t.Run("only excluded keys means no headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic:    topic,
+			Data:     []byte("test message"),
+			Metadata: map[string]string{"rawPayload": "true", "routingKey": "rk"},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, broker.lastMsgMetadata.Headers)
+	})
+
+	t.Run("no metadata means no headers", func(t *testing.T) {
+		err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+			Topic: topic,
+			Data:  []byte("test message"),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, broker.lastMsgMetadata.Headers)
+	})
+}
+
+// TestPublishExcludeHeaderMetaRegex tests that keys matching excludeHeaderMetaRegex are not set as headers
+func TestPublishExcludeHeaderMetaRegex(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	metadata := pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:               "anyhost",
+			metadataConsumerIDKey:             "consumer",
+			metadataExcludeHeaderMetaRegexKey: "^x-internal-.*$",
+			"publishMetadataAsHeaders":        "true",
+		},
+	}}
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), metadata))
+
+	topic := "excludetest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic: topic,
+		Data:  []byte("test message"),
+		Metadata: map[string]string{
+			"traceparent":       "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+			"x-internal-secret": "nope",
+			"X-Internal-Other":  "case-sensitive",
+			"x-custom":          "foo",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, amqp.Table{
+		"traceparent":      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"X-Internal-Other": "case-sensitive",
+		"x-custom":         "foo",
+	}, broker.lastMsgMetadata.Headers)
+}
+
+// TestPublishMetadataAsHeadersDisabledByDefault tests that no headers are set unless publishMetadataAsHeaders is true
+func TestPublishMetadataAsHeadersDisabledByDefault(t *testing.T) {
+	broker := newBroker()
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{metadataHostnameKey: "anyhost", metadataConsumerIDKey: "consumer"},
+	}}))
+	topic := "defaulttest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	require.NoError(t, pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "x-custom": "foo"},
+	}))
+	assert.Empty(t, broker.lastMsgMetadata.Headers)
+}
+
+func TestPublishHeadersUnsafeKeys(t *testing.T) {
+	r := newRabbitMQTest(newBroker())
+	r.metadata = &rabbitmqMetadata{}
+
+	t.Run("keys that break the broker or Dapr internals are skipped", func(t *testing.T) {
+		headers, err := r.publishHeaders(map[string]string{
+			"CC":                     "a",
+			"bcc":                    "b",
+			"pubsubName":             "pubsub",
+			"cloudevent.id":          "id",
+			"cloudevent.type":        "t",
+			"tracestate":             "",
+			strings.Repeat("k", 256): "too long",
+			strings.Repeat("k", 255): "ok",
+			"x-custom":               "foo",
+		}, defaultMaxPublishHeadersSize)
+		require.NoError(t, err)
+		assert.Equal(t, amqp.Table{strings.Repeat("k", 255): "ok", "x-custom": "foo"}, headers)
+	})
+
+	t.Run("headers larger than the frame size fail the publish", func(t *testing.T) {
+		md := map[string]string{}
+		for i := range 10 {
+			md[fmt.Sprintf("k%d", i)] = strings.Repeat("v", 20*1024)
+		}
+		headers, err := r.publishHeaders(md, defaultMaxPublishHeadersSize)
+		require.Error(t, err)
+		assert.Nil(t, headers)
+	})
 }
 
 func TestPublishMessagePropertiesToMetadataFlag(t *testing.T) {
@@ -1240,13 +1637,16 @@ func TestPassiveQueueDeclareIgnoresQueueArguments(t *testing.T) {
 }
 
 // TestActiveQueueDeclareStillValidatesQueueType guards the counterpart: when
-// this component declares the queue, an unsupported type is still rejected.
+// this component declares the queue, an unsupported type is still rejected,
+// and it is rejected before any dead letter object is declared so none is left
+// behind on the broker.
 func TestActiveQueueDeclareStillValidatesQueueType(t *testing.T) {
 	broker := newBroker()
 	r := newRabbitMQForExchangeTest(broker, &rabbitmqMetadata{
 		ExchangeKind:        amqp.ExchangeTopic,
 		ExchangeDeclareMode: exchangeDeclareModeDeclare,
 		QueueDeclareMode:    queueDeclareModeDeclare,
+		EnableDeadLetter:    true,
 	})
 
 	_, err := r.prepareSubscription(broker, pubsub.SubscribeRequest{
@@ -1256,6 +1656,10 @@ func TestActiveQueueDeclareStillValidatesQueueType(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), errorInvalidQueueType)
+	assert.NotContains(t, broker.declaredQueueArgs, "dlq-consumer-mytopic")
+	for _, exchange := range broker.declaredExchanges {
+		assert.NotEqual(t, "dlx-consumer-mytopic", exchange.name)
+	}
 }
 
 // TestMustReconnectOnAMQPError verifies that any AMQP error is treated as a
@@ -1411,4 +1815,49 @@ func TestSubscribeForeverCancelsConsumerWhenConsumeFails(t *testing.T) {
 	for _, tag := range consumed {
 		require.Containsf(t, cancelled, tag, "consumer %s was registered but never cancelled", tag)
 	}
+}
+
+type fakeConfirmation struct{ acked bool }
+
+func (f fakeConfirmation) Wait() bool { return f.acked }
+
+func TestConfirmationError(t *testing.T) {
+	require.NoError(t, confirmationError(fakeConfirmation{acked: true}))
+	require.Error(t, confirmationError(fakeConfirmation{acked: false}))
+}
+
+// TestPublishHeadersFrameSize tests that the headers size limit follows the negotiated frame size
+// and that an oversized table fails the publish with a terminal error without retrying.
+func TestPublishHeadersFrameSize(t *testing.T) {
+	broker := newBroker()
+	broker.frameSize = 64 * 1024
+	pubsubRabbitMQ := newRabbitMQTest(broker)
+	require.NoError(t, pubsubRabbitMQ.Init(t.Context(), pubsub.Metadata{Base: mdata.Base{
+		Properties: map[string]string{
+			metadataHostnameKey:        "anyhost",
+			metadataConsumerIDKey:      "consumer",
+			"publishMetadataAsHeaders": "true",
+		},
+	}}))
+	assert.Equal(t, 64*1024-framePropertiesOverhead, pubsubRabbitMQ.maxPublishHeadersSize())
+
+	topic := "frametest"
+	require.NoError(t, pubsubRabbitMQ.Subscribe(t.Context(), pubsub.SubscribeRequest{Topic: topic}, func(ctx context.Context, msg *pubsub.NewMessage) error {
+		return nil
+	}))
+
+	// 80 KiB fits the default limit but not the negotiated one
+	err := pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"x-custom": strings.Repeat("v", 80*1024)},
+	})
+	require.Error(t, err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	require.NoError(t, pubsubRabbitMQ.Publish(t.Context(), &pubsub.PublishRequest{
+		Topic:    topic,
+		Data:     []byte("test message"),
+		Metadata: map[string]string{"x-custom": strings.Repeat("v", 1024)},
+	}))
 }

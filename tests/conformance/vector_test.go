@@ -29,6 +29,7 @@ import (
 	confvector "github.com/dapr/components-contrib/tests/conformance/vector"
 	"github.com/dapr/components-contrib/vector"
 	vectoropensearch "github.com/dapr/components-contrib/vector/aws/opensearch"
+	vectorinmemory "github.com/dapr/components-contrib/vector/in-memory"
 	vectormeilisearch "github.com/dapr/components-contrib/vector/meilisearch"
 )
 
@@ -79,6 +80,8 @@ func loadVectorComponent(name string) vector.Vector {
 	switch name {
 	case "aws.opensearch":
 		return vectoropensearch.NewOpenSearch(testLogger)
+	case "in-memory":
+		return vectorinmemory.NewInMemoryVector(testLogger)
 	case "meilisearch":
 		return vectormeilisearch.NewMeilisearch(testLogger)
 	default:

@@ -27,6 +27,7 @@ import (
 
 	"github.com/dapr/components-contrib/search"
 	searchopensearch "github.com/dapr/components-contrib/search/aws/opensearch"
+	searchinmemory "github.com/dapr/components-contrib/search/in-memory"
 	searchmeilisearch "github.com/dapr/components-contrib/search/meilisearch"
 	confsearch "github.com/dapr/components-contrib/tests/conformance/search"
 	"github.com/dapr/components-contrib/tests/conformance/utils"
@@ -79,6 +80,8 @@ func loadSearchComponent(name string) search.Search {
 	switch name {
 	case "aws.opensearch":
 		return searchopensearch.NewOpenSearch(testLogger)
+	case "in-memory":
+		return searchinmemory.NewInMemorySearch(testLogger)
 	case "meilisearch":
 		return searchmeilisearch.NewMeilisearch(testLogger)
 	default:

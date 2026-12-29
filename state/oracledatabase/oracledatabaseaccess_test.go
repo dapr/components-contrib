@@ -42,6 +42,7 @@ func TestConnectionString(t *testing.T) {
 		expectedError  string
 		withWallet     bool
 		walletLocation string
+		traceFile      string
 	}{
 		{
 			name: "Simple URL format",
@@ -79,7 +80,7 @@ func TestConnectionString(t *testing.T) {
 			},
 			withWallet:     true,
 			walletLocation: "/path/to/wallet",
-			expectedConn:   "oracle://system:pass@localhost:1521/service?WALLET=%2Fpath%2Fto%2Fwallet&TRACE FILE=trace.log&SSL=enable&SSL Verify=false",
+			expectedConn:   "oracle://system:pass@localhost:1521/service?WALLET=%2Fpath%2Fto%2Fwallet&SSL=enable&SSL Verify=false",
 		},
 		{
 			name: "Descriptor with wallet",
@@ -89,7 +90,7 @@ func TestConnectionString(t *testing.T) {
 			},
 			withWallet:     true,
 			walletLocation: "/path/to/wallet",
-			expectedConn:   "oracle://:@:0/?WALLET=%2Fpath%2Fto%2Fwallet&TRACE FILE=trace.log&SSL=enable&SSL Verify=false&connStr=%28DESCRIPTION%3D%28ADDRESS%3D%28PROTOCOL%3DTCP%29%28HOST%3Dtest.example.com%29%28PORT%3D1521%29%29%28CONNECT_DATA%3D%28SERVICE_NAME%3DFREEPDB1%29%29%29",
+			expectedConn:   "oracle://:@:0/?WALLET=%2Fpath%2Fto%2Fwallet&SSL=enable&SSL Verify=false&connStr=%28DESCRIPTION%3D%28ADDRESS%3D%28PROTOCOL%3DTCP%29%28HOST%3Dtest.example.com%29%28PORT%3D1521%29%29%28CONNECT_DATA%3D%28SERVICE_NAME%3DFREEPDB1%29%29%29",
 		},
 		{
 			name: "URL with descriptor and existing parameters",
@@ -99,7 +100,18 @@ func TestConnectionString(t *testing.T) {
 			},
 			withWallet:     true,
 			walletLocation: "/path/to/wallet",
-			expectedConn:   "oracle://system:pass@:0/?param1=value1&TRACE FILE=trace.log&SSL=enable&SSL Verify=false&WALLET=%2Fpath%2Fto%2Fwallet&connStr=%28DESCRIPTION%3D%28ADDRESS%3D%28PROTOCOL%3DTCP%29%28HOST%3Dtest.example.com%29%28PORT%3D1521%29%29%28CONNECT_DATA%3D%28SERVICE_NAME%3DFREEPDB1%29%29%29",
+			expectedConn:   "oracle://system:pass@:0/?param1=value1&SSL=enable&SSL Verify=false&WALLET=%2Fpath%2Fto%2Fwallet&connStr=%28DESCRIPTION%3D%28ADDRESS%3D%28PROTOCOL%3DTCP%29%28HOST%3Dtest.example.com%29%28PORT%3D1521%29%29%28CONNECT_DATA%3D%28SERVICE_NAME%3DFREEPDB1%29%29%29",
+		},
+		{
+			name: "URL with wallet keeps the trace file of the connection string",
+			metadata: map[string]string{
+				"connectionString":     "oracle://system:pass@localhost:1521/service?TRACE%20FILE=%2Fvar%2Flog%2Foracle%2Ftrace.log",
+				"oracleWalletLocation": "/path/to/wallet",
+			},
+			withWallet:     true,
+			walletLocation: "/path/to/wallet",
+			traceFile:      "/var/log/oracle/trace.log",
+			expectedConn:   "oracle://system:pass@localhost:1521/service?TRACE FILE=%2Fvar%2Flog%2Foracle%2Ftrace.log&WALLET=%2Fpath%2Fto%2Fwallet&SSL=enable&SSL Verify=false",
 		},
 		{
 			name: "Compressed descriptor format",
@@ -157,6 +169,9 @@ func TestConnectionString(t *testing.T) {
 				assert.Equal(t, tt.walletLocation, meta.OracleWalletLocation)
 				assert.Contains(t, actualConnectionString, "WALLET=")
 				assert.Contains(t, actualConnectionString, "SSL=enable")
+				// The wallet must not turn on driver tracing. Only a TRACE FILE
+				// set in the connection string is passed to the driver.
+				assert.Equal(t, tt.traceFile, actualURL.Query().Get("TRACE FILE"))
 			}
 		})
 	}

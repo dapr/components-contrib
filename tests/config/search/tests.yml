@@ -46,6 +46,15 @@ components:
           multi_match:
             query: hyundai
             fields: ["content.title", "content.body"]
+  - component: in-memory
+    operations:
+      - queued-ack
+      - total-hits
+      - continuation-token
+      - filter
+      - sort
+      - return-fields
+      - search-fields
   - component: meilisearch
     operations:
       - queued-ack

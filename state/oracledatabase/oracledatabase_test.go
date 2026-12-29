@@ -76,6 +76,10 @@ func (m *fakeDBaccess) ExecuteMulti(parentCtx context.Context, reqs []state.Tran
 	return nil
 }
 
+func (m *fakeDBaccess) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+	return &state.KeysLikeResponse{}, nil
+}
+
 func (m *fakeDBaccess) Close() error {
 	return nil
 }
@@ -170,3 +174,5 @@ func createOracleDatabase(t *testing.T) *OracleDatabase {
 
 	return odb
 }
+
+var _ state.KeysLiker = (*OracleDatabase)(nil)

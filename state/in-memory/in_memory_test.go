@@ -15,6 +15,7 @@ package inmemory
 
 import (
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 
 	"github.com/dapr/components-contrib/state"
 	"github.com/dapr/kit/logger"
+	"github.com/dapr/kit/ptr"
 )
 
 func TestReadAndWrite(t *testing.T) {
@@ -180,4 +182,120 @@ func TestReadAndWrite(t *testing.T) {
 
 func Test_KeyLike(t *testing.T) {
 	var _ state.KeysLiker = NewInMemoryStateStore(nil).(*InMemoryStore)
+}
+
+func TestETagExpiredAndInOrder(t *testing.T) {
+	newStore := func(t *testing.T) (*InMemoryStore, *clocktesting.FakeClock) {
+		store := newStateStore(logger.NewLogger("test"))
+		fakeClock := clocktesting.NewFakeClock(time.Now())
+		// no Init, so the cleanup thread can't collect the expired item
+		store.clock = fakeClock
+		return store, fakeClock
+	}
+
+	requireMismatch := func(t *testing.T, err error) {
+		t.Helper()
+		var etagErr *state.ETagError
+		require.ErrorAs(t, err, &etagErr)
+		assert.Equal(t, state.ETagMismatch, etagErr.Kind())
+	}
+
+	setExpired := func(t *testing.T, store *InMemoryStore, clock *clocktesting.FakeClock) *string {
+		t.Helper()
+		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: "a", Value: "a1", Metadata: map[string]string{"ttlInSeconds": "1"}}))
+		etag := store.items["a"].etag
+		clock.Step(2 * time.Second)
+		require.NotNil(t, store.items["a"])
+		return etag
+	}
+
+	t.Run("set with etag on expired item", func(t *testing.T) {
+		store, clock := newStore(t)
+		etag := setExpired(t, store, clock)
+		requireMismatch(t, store.Set(t.Context(), &state.SetRequest{Key: "a", Value: "a2", ETag: etag}))
+		requireMismatch(t, store.Multi(t.Context(), &state.TransactionalStateRequest{Operations: []state.TransactionalStateOperation{
+			state.SetRequest{Key: "a", Value: "a2", ETag: etag},
+		}}))
+	})
+
+	t.Run("delete with etag on expired item", func(t *testing.T) {
+		store, clock := newStore(t)
+		etag := setExpired(t, store, clock)
+		requireMismatch(t, store.Delete(t.Context(), &state.DeleteRequest{Key: "a", ETag: etag}))
+		requireMismatch(t, store.Multi(t.Context(), &state.TransactionalStateRequest{Operations: []state.TransactionalStateOperation{
+			state.DeleteRequest{Key: "a", ETag: etag},
+		}}))
+	})
+
+	t.Run("etag is checked against earlier ops in the transaction", func(t *testing.T) {
+		store, _ := newStore(t)
+		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: "a", Value: "a1"}))
+		etag := store.items["a"].etag
+
+		requireMismatch(t, store.Multi(t.Context(), &state.TransactionalStateRequest{Operations: []state.TransactionalStateOperation{
+			state.SetRequest{Key: "a", Value: "a2", ETag: etag},
+			state.SetRequest{Key: "a", Value: "a3", ETag: etag},
+		}}))
+		requireMismatch(t, store.Multi(t.Context(), &state.TransactionalStateRequest{Operations: []state.TransactionalStateOperation{
+			state.DeleteRequest{Key: "a"},
+			state.DeleteRequest{Key: "a", ETag: etag},
+		}}))
+
+		res, err := store.Get(t.Context(), &state.GetRequest{Key: "a"})
+		require.NoError(t, err)
+		assert.JSONEq(t, `"a1"`, string(res.Data))
+		assert.Equal(t, etag, res.ETag)
+	})
+
+	t.Run("retried set-only request still checks its etag", func(t *testing.T) {
+		store, _ := newStore(t)
+		require.NoError(t, store.Set(t.Context(), &state.SetRequest{Key: "a", Value: "a1"}))
+
+		for _, req := range []*state.TransactionalStateRequest{
+			{Operations: []state.TransactionalStateOperation{state.SetRequest{Key: "a", Value: "a2", ETag: ptr.Of("stale")}}},
+			{Operations: []state.TransactionalStateOperation{state.SetRequest{Key: "a", Value: "a2", Options: state.SetStateOption{Concurrency: state.FirstWrite}}}},
+		} {
+			requireMismatch(t, store.Multi(t.Context(), req))
+			requireMismatch(t, store.Multi(t.Context(), req))
+		}
+
+		res, err := store.Get(t.Context(), &state.GetRequest{Key: "a"})
+		require.NoError(t, err)
+		assert.JSONEq(t, `"a1"`, string(res.Data))
+	})
+}
+
+// Close must return when it runs at the moment the background goroutine wakes
+// up to remove expired items. The goroutine wakes up one second after Init, so
+// the stores are closed at small steps around that second.
+func TestCloseDuringExpiredItemsCleanup(t *testing.T) {
+	const (
+		stores = 100
+		items  = 5000
+		step   = 200 * time.Microsecond
+	)
+
+	closed := make(chan struct{}, stores)
+	for i := range stores {
+		store := newStateStore(logger.NewLogger("test"))
+		for j := range items {
+			store.items[strconv.Itoa(j)] = &inMemStateStoreItem{}
+		}
+
+		go func() {
+			assert.NoError(t, store.Init(t.Context(), state.Metadata{}))
+			time.Sleep(time.Second + time.Duration(i-stores/2)*step)
+			assert.NoError(t, store.Close())
+			closed <- struct{}{}
+		}()
+	}
+
+	timeout := time.After(10 * time.Second)
+	for i := range stores {
+		select {
+		case <-closed:
+		case <-timeout:
+			require.Failf(t, "Close did not return", "%d of %d stores still closing", stores-i, stores)
+		}
+	}
 }

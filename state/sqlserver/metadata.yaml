@@ -62,6 +62,13 @@ metadata:
       "dapr_metadata"
     default: |
       "dapr_metadata"
+  - name: databaseName
+    description: |
+      The name of the database to use. Only used when the connection string does not specify a database. Alpha-numeric with underscores.
+    example: |
+      "dapr"
+    default: |
+      "dapr"
   - name: schemaName
     description: |
       The schema to use.

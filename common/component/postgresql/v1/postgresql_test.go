@@ -102,6 +102,27 @@ func TestValidSetRequest(t *testing.T) {
 	})
 }
 
+func TestFirstWriteOnExistingKey(t *testing.T) {
+	m, _ := mockDatabase(t)
+	defer m.db.Close()
+
+	// The first-write upsert updates no row when the key already exists.
+	m.db.ExpectExec("INSERT INTO").
+		WithArgs("key", pgxmock.AnyArg(), false).
+		WillReturnResult(pgxmock.NewResult("INSERT", 0))
+
+	err := m.pg.Set(t.Context(), &state.SetRequest{
+		Key:     "key",
+		Value:   "value",
+		Options: state.SetStateOption{Concurrency: state.FirstWrite},
+	})
+
+	var etagErr *state.ETagError
+	require.ErrorAs(t, err, &etagErr)
+	require.Equal(t, state.ETagMismatch, etagErr.Kind())
+	require.NoError(t, m.db.ExpectationsWereMet())
+}
+
 func TestInvalidMultiSetRequestNoKey(t *testing.T) {
 	// Arrange
 	m, _ := mockDatabase(t)

@@ -73,6 +73,7 @@ func New(logger logger.Logger) state.Store {
 			state.FeatureETag,
 			state.FeatureTransactional,
 			state.FeatureTTL,
+			state.FeatureKeysLike,
 		},
 		logger:          logger,
 		migratorFactory: newMigration,
@@ -431,7 +432,7 @@ func (s *SQLServer) CleanupExpired() error {
 	return nil
 }
 
-func (s *SQLServer) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
+func (s *SQLServer) KeysLike(ctx context.Context, req *state.KeysLikeRequest) (*state.KeysLikeResponse, error) {
 	if len(req.Pattern) == 0 {
 		return nil, state.ErrKeysLikeEmptyPattern
 	}
@@ -456,10 +457,10 @@ func (s *SQLServer) KeysLike(ctx context.Context, req state.KeysLikeRequest) (*s
 	var query string
 	if req.PageSize != nil && *req.PageSize > 0 {
 		pageSize = *req.PageSize
-		take := int64(pageSize + 1)
+		take := int64(pageSize) + 1
 
 		query = fmt.Sprintf(`
-SELECT TOP (@take) [Key]
+SELECT TOP (@take) CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 
@@ -467,7 +468,7 @@ FROM %s
 	} else {
 		// No paging: return all keys (be careful on huge tables)
 		query = fmt.Sprintf(`
-SELECT [Key]
+SELECT CAST([Key] AS NVARCHAR(MAX))
 FROM %s
 %s%s%s`, table, baseWhere, seekClause, orderBy)
 	}
@@ -496,9 +497,10 @@ FROM %s
 
 	//nolint:gosec
 	if pageSize > 0 && uint32(len(keys)) > pageSize {
-		next := keys[pageSize]
-		resp.ContinuationToken = &next
 		keys = keys[:pageSize]
+		// The next page seeks with [Key] > token, so the token is the last returned key.
+		last := keys[pageSize-1]
+		resp.ContinuationToken = &last
 	}
 
 	resp.Keys = append(resp.Keys, keys...)

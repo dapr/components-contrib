@@ -14,6 +14,7 @@ limitations under the License.
 package file
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -82,8 +83,8 @@ func (j *localSecretStore) Init(_ context.Context, metadata secretstores.Metadat
 		allSecrets := map[string]interface{}{}
 		for k, v := range jsonConfig {
 			switch v := v.(type) {
-			case string:
-				allSecrets[k] = v
+			case string, bool, json.Number, nil:
+				allSecrets[k] = primitiveToString(v)
 			case map[string]interface{}:
 				j.secrets = make(map[string]interface{})
 				_ = j.visitJSONObject(v) //nolint:errcheck // legacy behavior preserved
@@ -214,11 +215,19 @@ func (j *localSecretStore) visitProperty(property interface{}) error {
 		return j.visitJSONObject(v)
 	case []interface{}:
 		return j.visitArray(v)
-	case bool, string, int, float32, float64, byte, nil:
-		return j.visitPrimitive(fmt.Sprintf("%s", v))
+	case string, bool, json.Number, nil:
+		return j.visitPrimitive(primitiveToString(v))
 	default:
 		return errors.New("couldn't parse property")
 	}
+}
+
+// primitiveToString returns null as an empty string, like the HashiCorp Vault secret store.
+func primitiveToString(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
 }
 
 func (j *localSecretStore) exitContext() {
@@ -265,9 +274,15 @@ func (j *localSecretStore) readLocalFile(secretsFile string) (map[string]interfa
 	}
 
 	var jsonConfig map[string]interface{}
-	err = json.Unmarshal(byteValue, &jsonConfig)
+	dec := json.NewDecoder(bytes.NewReader(byteValue))
+	// Keep numbers as written in the file: a float64 loses digits of large numbers.
+	dec.UseNumber()
+	err = dec.Decode(&jsonConfig)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to parse the secrets file: %w", err)
+	}
+	if _, err = dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected data after the JSON object in the secrets file")
 	}
 
 	return jsonConfig, nil

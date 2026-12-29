@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -227,5 +229,74 @@ func TestMultiValuedSecrets(t *testing.T) {
 				"child2:child4": "00000",
 			},
 		}, resp.Data)
+	})
+}
+
+func TestSecretsFileValueTypes(t *testing.T) {
+	initStore := func(t *testing.T, content, multiValued string) (secretstores.SecretStore, error) {
+		t.Helper()
+		secretsFile := filepath.Join(t.TempDir(), "secrets.json")
+		require.NoError(t, os.WriteFile(secretsFile, []byte(content), 0o600))
+
+		s := NewLocalSecretStore(logger.NewLogger("test"))
+		m := secretstores.Metadata{}
+		m.Properties = map[string]string{
+			"secretsFile": secretsFile,
+			"multiValued": multiValued,
+		}
+		return s, s.Init(t.Context(), m)
+	}
+
+	const content = `{
+		"text": "value",
+		"port": 5432,
+		"large": 12345678901234567890,
+		"decimal": 1.50,
+		"tls": true,
+		"null": null,
+		"db": {"port": 5432, "tls": false, "null": null, "hosts": ["a", 1]}
+	}`
+
+	t.Run("single-valued", func(t *testing.T) {
+		s, err := initStore(t, content, "false")
+		require.NoError(t, err)
+
+		resp, err := s.BulkGetSecret(t.Context(), secretstores.BulkGetSecretRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]map[string]string{
+			"text":       {"text": "value"},
+			"port":       {"port": "5432"},
+			"large":      {"large": "12345678901234567890"},
+			"decimal":    {"decimal": "1.50"},
+			"tls":        {"tls": "true"},
+			"null":       {"null": ""},
+			"db:port":    {"db:port": "5432"},
+			"db:tls":     {"db:tls": "false"},
+			"db:null":    {"db:null": ""},
+			"db:hosts:0": {"db:hosts:0": "a"},
+			"db:hosts:1": {"db:hosts:1": "1"},
+		}, resp.Data)
+	})
+
+	t.Run("multi-valued", func(t *testing.T) {
+		s, err := initStore(t, content, "true")
+		require.NoError(t, err)
+
+		resp, err := s.BulkGetSecret(t.Context(), secretstores.BulkGetSecretRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]map[string]string{
+			"text":    {"text": "value"},
+			"port":    {"port": "5432"},
+			"large":   {"large": "12345678901234567890"},
+			"decimal": {"decimal": "1.50"},
+			"tls":     {"tls": "true"},
+			"null":    {"null": ""},
+			"db":      {"port": "5432", "tls": "false", "null": "", "hosts:0": "a", "hosts:1": "1"},
+		}, resp.Data)
+	})
+
+	t.Run("data after the JSON object is an error", func(t *testing.T) {
+		_, err := initStore(t, `{"a": "b"} }`, "false")
+		require.Error(t, err)
 	})
 }

@@ -53,7 +53,10 @@ func (consumer *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, clai
 	}
 
 	if isBulkSubscribe {
-		ticker := time.NewTicker(time.Duration(handlerConfig.SubscribeConfig.MaxAwaitDurationMs) * time.Millisecond)
+		topic := claim.Topic()
+		partition := claim.Partition()
+		maxAwaitMs := handlerConfig.SubscribeConfig.MaxAwaitDurationMs
+		ticker := time.NewTicker(time.Duration(maxAwaitMs) * time.Millisecond)
 		defer ticker.Stop()
 		messages := make([]*sarama.ConsumerMessage, 0, handlerConfig.SubscribeConfig.MaxMessagesCount)
 		for {
@@ -84,14 +87,20 @@ func (consumer *consumer) ConsumeClaim(session sarama.ConsumerGroupSession, clai
 				if message != nil {
 					messages = append(messages, message)
 					if len(messages) >= handlerConfig.SubscribeConfig.MaxMessagesCount {
+						consumer.k.logger.Debugf("Kafka bulk flush: reason=count topic=%s partition=%d size=%d", topic, partition, len(messages))
 						_ = consumer.flushBulkMessages(claim, messages, session, handlerConfig.BulkHandler, b, ct) //nolint:errcheck // legacy behavior preserved
 						messages = messages[:0]
-						ticker.Reset(time.Duration(handlerConfig.SubscribeConfig.MaxAwaitDurationMs) * time.Millisecond)
+						ticker.Reset(time.Duration(maxAwaitMs) * time.Millisecond)
+						consumer.k.logger.Debugf("Kafka bulk timer reset: topic=%s partition=%d next=%dms", topic, partition, maxAwaitMs)
 					}
 				}
 				consumer.mutex.Unlock()
 			case <-ticker.C:
 				consumer.mutex.Lock()
+				// The ticker fires every interval, so only log when there is something to send.
+				if len(messages) > 0 {
+					consumer.k.logger.Debugf("Kafka bulk flush: reason=timer topic=%s partition=%d size=%d", topic, partition, len(messages))
+				}
 				_ = consumer.flushBulkMessages(claim, messages, session, handlerConfig.BulkHandler, b, ct) //nolint:errcheck // legacy behavior preserved
 				messages = messages[:0]
 				consumer.mutex.Unlock()

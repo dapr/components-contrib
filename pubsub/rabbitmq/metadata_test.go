@@ -590,6 +590,33 @@ func TestCreateMetadata(t *testing.T) {
 	})
 }
 
+func TestCreateMetadataExcludeHeaderMetaRegex(t *testing.T) {
+	log := logger.NewLogger("test")
+
+	t.Run("not set", func(t *testing.T) {
+		md, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{}}}, log)
+		require.NoError(t, err)
+		assert.Nil(t, md.excludeHeaderMetaRegex)
+	})
+
+	t.Run("valid regex", func(t *testing.T) {
+		md, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataExcludeHeaderMetaRegexKey: "^x-internal-.*$",
+		}}}, log)
+		require.NoError(t, err)
+		require.NotNil(t, md.excludeHeaderMetaRegex)
+		assert.True(t, md.excludeHeaderMetaRegex.MatchString("x-internal-a"))
+		assert.False(t, md.excludeHeaderMetaRegex.MatchString("x-custom"))
+	})
+
+	t.Run("invalid regex", func(t *testing.T) {
+		_, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataExcludeHeaderMetaRegexKey: "([",
+		}}}, log)
+		require.ErrorContains(t, err, metadataExcludeHeaderMetaRegexKey)
+	})
+}
+
 func TestConnectionURI(t *testing.T) {
 	log := logger.NewLogger("test")
 

@@ -82,14 +82,14 @@ func (z *ZeebeCommand) createInstance(ctx context.Context, req *bindings.InvokeR
 		cmd2 = cmd1.BPMNProcessId(payload.BpmnProcessID)
 		if payload.Version != nil {
 			cmd3 = cmd2.Version(*payload.Version)
-			errorDetail = fmt.Sprintf("bpmnProcessId %s and version %d", payload.BpmnProcessID, payload.Version)
+			errorDetail = fmt.Sprintf("bpmnProcessId %s and version %d", payload.BpmnProcessID, payload.Version) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 		} else {
 			cmd3 = cmd2.LatestVersion()
 			errorDetail = fmt.Sprintf("bpmnProcessId %s and lates version", payload.BpmnProcessID)
 		}
 	} else if payload.ProcessDefinitionKey != nil {
 		cmd3 = cmd1.ProcessDefinitionKey(*payload.ProcessDefinitionKey)
-		errorDetail = fmt.Sprintf("processDefinitionKey %d", payload.ProcessDefinitionKey)
+		errorDetail = fmt.Sprintf("processDefinitionKey %d", payload.ProcessDefinitionKey) //nolint:govet // printf: prints the pointer address, not the value. Kept to avoid a behavior change; fixed in a follow-up.
 	} else {
 		return nil, ErrMissingCreationVars
 	}

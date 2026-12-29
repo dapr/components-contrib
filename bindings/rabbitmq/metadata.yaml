@@ -35,8 +35,6 @@ metadata:
       Tells RabbitMQ to persist message in storage.
     default: 'false'
     example: '"true", "false"'
-    binding:
-      output: true
   - name: deleteWhenUnused
     type: bool
     description: "Enables or disables auto-delete."
@@ -52,8 +50,6 @@ metadata:
     url:
       title: "RabbitMQ Time-To-Live and Expiration"
       url: "https://www.rabbitmq.com/ttl.html"
-    binding:
-      output: true
   - name: prefetchCount
     type: number
     description: |

@@ -37,7 +37,7 @@ components:
   - component: azure.blobstorage.v2
     operations: [ "etag", "first-write" ]
   - component: azure.sql
-    operations: [ "transaction", "etag", "first-write", "ttl" ]
+    operations: [ "transaction", "etag", "first-write", "ttl", "keyslike" ]
     config:
       # This component requires etags to be hex-encoded numbers
       badEtag: "FFFF"

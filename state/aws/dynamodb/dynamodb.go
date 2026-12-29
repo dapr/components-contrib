@@ -232,7 +232,7 @@ func (d *StateStore) Set(ctx context.Context, req *state.SetRequest) error {
 	}
 
 	_, err = d.dynamodbClient.PutItem(ctx, pd.ToPutItemInput())
-	if err != nil && req.HasETag() {
+	if err != nil && (req.HasETag() || req.Options.Concurrency == state.FirstWrite) {
 		var cErr *types.ConditionalCheckFailedException
 		switch {
 		case errors.As(err, &cErr):

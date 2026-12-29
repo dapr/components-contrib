@@ -622,9 +622,9 @@ func TestSet(t *testing.T) {
 			},
 		}
 		err := s.Set(t.Context(), req)
-		require.Error(t, err)
 		var tagErr *state.ETagError
-		assert.NotErrorAs(t, err, &tagErr, "did not expect *state.ETagError")
+		require.ErrorAs(t, err, &tagErr)
+		assert.Equal(t, state.ETagMismatch, tagErr.Kind())
 	})
 
 	t.Run("Successfully set item with ttl = -1", func(t *testing.T) {

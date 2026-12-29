@@ -95,7 +95,7 @@ func (r *redisStreams) Init(ctx context.Context, metadata pubsub.Metadata) error
 	if r.clientSettings.MaxLenApprox > 0 && r.clientSettings.StreamTTL > 0 {
 		r.logger.Warn("redis streams: maxLenApprox and streamTTL cannot be used together; only one stream trimming strategy can be active at a time.")
 	}
-	r.queue = make(chan redisMessageWrapper, int(r.clientSettings.QueueDepth)) //nolint:gosec
+	r.queue = make(chan redisMessageWrapper, int(r.clientSettings.QueueDepth))
 
 	for range r.clientSettings.Concurrency {
 		r.wg.Add(1)

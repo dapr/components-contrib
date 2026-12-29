@@ -24,7 +24,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/cenkalti/backoff/v4"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"golang.org/x/mod/semver"
 	"golang.org/x/oauth2"
 
@@ -270,7 +270,7 @@ func ParseClientFromProperties(properties map[string]string, componentType metad
 	// start the token refresh goroutine
 
 	if settings.UseEntraID {
-		go runTokenRefreshLoop(c, settings.Username, entraIDTokenExpiry, logger, "entraID", settings.fetchToken)
+		go runTokenRefreshLoop(c, settings.Username, entraIDTokenExpiry, logger, "entraID", settings.fetchToken) //nolint:gosec // G118: the token refresh loop runs for the life of the client, not of the init context.
 	}
 	if settings.UseOIDC {
 		StartOIDCTokenRefreshBackgroundRoutine(c, settings.Username, oidcTokenExpiry, oidcTokenSource, logger)
@@ -317,8 +317,8 @@ func (s *Settings) InitEntraID(ctx context.Context, properties *map[string]strin
 	if err != nil {
 		return time.Time{}, fmt.Errorf("redis client configuration error: %w", err)
 	}
-	objectID, _ := parsedToken.Get("oid")
-	oid, _ := objectID.(string)
+	var oid string
+	_ = parsedToken.Get("oid", &oid)
 	if oid == "" {
 		return time.Time{}, errors.New("redis client configuration error: could not parse object ID from Auth token")
 	}

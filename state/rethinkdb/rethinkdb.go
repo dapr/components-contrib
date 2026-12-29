@@ -129,11 +129,11 @@ func (s *RethinkDB) Init(ctx context.Context, metadata state.Metadata) error {
 		ReadTimeout:         cfg.ReadTimeout,
 		KeepAlivePeriod:     cfg.KeepAlivePeriod,
 		HandshakeVersion:    r.HandshakeVersion(cfg.HandshakeVersion),
-		MaxIdle:             cfg.MaxIdle,
+		MaxIdle:             cfg.MaxIdle, //nolint:staticcheck // SA1019: MaxIdle is deprecated in favor of InitialCap. Kept to avoid a behavior change in a lint update.
 		InitialCap:          cfg.InitialCap,
 		MaxOpen:             cfg.MaxOpen,
 		DiscoverHosts:       cfg.DiscoverHosts,
-		NodeRefreshInterval: cfg.NodeRefreshInterval,
+		NodeRefreshInterval: cfg.NodeRefreshInterval, //nolint:staticcheck // SA1019: NodeRefreshInterval is deprecated and unused by the driver. Kept to avoid a behavior change in a lint update.
 		UseJSONNumber:       cfg.UseJSONNumber,
 		NumRetries:          cfg.NumRetries,
 		HostDecayDuration:   cfg.HostDecayDuration,

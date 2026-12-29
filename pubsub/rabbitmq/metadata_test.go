@@ -472,6 +472,149 @@ func TestCreateMetadata(t *testing.T) {
 		// assert
 		require.Error(t, err)
 	})
+
+	t.Run("queueType defaults to classic", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+
+		// act
+		m, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.NoError(t, err)
+		assert.Equal(t, amqp.QueueTypeClassic, m.QueueType)
+	})
+
+	t.Run("queueType quorum with deletedWhenUnused false", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = amqp.QueueTypeQuorum
+		fakeMetaData.Properties[metadataDeleteWhenUnusedKey] = "false"
+
+		// act
+		m, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.NoError(t, err)
+		assert.Equal(t, amqp.QueueTypeQuorum, m.QueueType)
+	})
+
+	t.Run("queueType is case-insensitive", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = "Quorum"
+		fakeMetaData.Properties[metadataDeleteWhenUnusedKey] = "false"
+
+		// act
+		m, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.NoError(t, err)
+		assert.Equal(t, amqp.QueueTypeQuorum, m.QueueType)
+	})
+
+	t.Run("queueType quorum skips durability constraints in passive queue declare mode", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = amqp.QueueTypeQuorum
+		fakeMetaData.Properties[metadataQueueDeclareModeKey] = queueDeclareModePassive
+
+		// act
+		m, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.NoError(t, err)
+		assert.Equal(t, amqp.QueueTypeQuorum, m.QueueType)
+	})
+
+	t.Run("queueType is invalid", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = "invalid"
+
+		// act
+		_, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid RabbitMQ queue type")
+	})
+
+	t.Run("queueType quorum requires deletedWhenUnused false", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = amqp.QueueTypeQuorum
+
+		// act
+		_, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "quorum queues require deletedWhenUnused to be false")
+	})
+
+	t.Run("queueType quorum requires durable true", func(t *testing.T) {
+		fakeProperties := getFakeProperties()
+
+		fakeMetaData := pubsub.Metadata{
+			Base: mdata.Base{Properties: fakeProperties},
+		}
+		fakeMetaData.Properties[reqMetadataQueueTypeKey] = amqp.QueueTypeQuorum
+		fakeMetaData.Properties[metadataDeleteWhenUnusedKey] = "false"
+		fakeMetaData.Properties[metadataDurableKey] = "false"
+
+		// act
+		_, err := createMetadata(fakeMetaData, log)
+
+		// assert
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "quorum queues require durable to be true")
+	})
+}
+
+func TestCreateMetadataExcludeHeaderMetaRegex(t *testing.T) {
+	log := logger.NewLogger("test")
+
+	t.Run("not set", func(t *testing.T) {
+		md, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{}}}, log)
+		require.NoError(t, err)
+		assert.Nil(t, md.excludeHeaderMetaRegex)
+	})
+
+	t.Run("valid regex", func(t *testing.T) {
+		md, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataExcludeHeaderMetaRegexKey: "^x-internal-.*$",
+		}}}, log)
+		require.NoError(t, err)
+		require.NotNil(t, md.excludeHeaderMetaRegex)
+		assert.True(t, md.excludeHeaderMetaRegex.MatchString("x-internal-a"))
+		assert.False(t, md.excludeHeaderMetaRegex.MatchString("x-custom"))
+	})
+
+	t.Run("invalid regex", func(t *testing.T) {
+		_, err := createMetadata(pubsub.Metadata{Base: mdata.Base{Properties: map[string]string{
+			metadataExcludeHeaderMetaRegexKey: "([",
+		}}}, log)
+		require.ErrorContains(t, err, metadataExcludeHeaderMetaRegexKey)
+	})
 }
 
 func TestConnectionURI(t *testing.T) {

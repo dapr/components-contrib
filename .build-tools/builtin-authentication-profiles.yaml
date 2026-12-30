@@ -107,7 +107,7 @@ azuread:
         example: '"WorkloadIdentity"'
       - name: azureDisableInstanceDiscovery
         description: |
-          Disables Microsoft Entra instance discovery for workload identity, including SPIFFE workload identity. Disabling instance discovery also disables authority validation, so set this only when the configured authority is trusted and instance discovery is not available, such as in a disconnected or private cloud. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false. Does not affect managed identity or Azure CLI authentication.
+          Disables Microsoft Entra instance discovery for workload identity, including SPIFFE workload identity. Disabling instance discovery also disables authority validation, so use it only when the selected authority is trusted and instance discovery is unavailable. WorkloadIdentity uses AZURE_AUTHORITY_HOST, but SPIFFEWorkloadIdentity uses azureEnvironment, which supports only Azure public, China, and US Government clouds; this setting does not configure a custom or private authority. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false. Does not affect managed identity or Azure CLI authentication.
         default: '"false"'
         example: '"true"'
         type: bool
@@ -130,7 +130,7 @@ azuread:
         example: '"Ecy3XG7zVZK3/vl/a2NSB+a1zXLa8RnMum/IgD0E"'
       - name: azureDisableInstanceDiscovery
         description: |
-          Disables Microsoft Entra instance discovery for client credentials. Disabling instance discovery also disables authority validation, so set this only when the configured authority is trusted and instance discovery is not available, such as in a disconnected or private cloud. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false.
+          Disables Microsoft Entra instance discovery for client credentials. Disabling instance discovery also disables authority validation, so use it only when the selected authority is trusted and instance discovery is unavailable. azureEnvironment selects Azure public, China, or US Government clouds; this setting does not configure a custom or private authority. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false.
         default: '"false"'
         example: '"true"'
         type: bool
@@ -172,7 +172,7 @@ azuread:
         example: '"password"'
       - name: azureDisableInstanceDiscovery
         description: |
-          Disables Microsoft Entra instance discovery for client certificates. Disabling instance discovery also disables authority validation, so set this only when the configured authority is trusted and instance discovery is not available, such as in a disconnected or private cloud. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false.
+          Disables Microsoft Entra instance discovery for client certificates. Disabling instance discovery also disables authority validation, so use it only when the selected authority is trusted and instance discovery is unavailable. azureEnvironment selects Azure public, China, or US Government clouds; this setting does not configure a custom or private authority. Accepts y, yes, true, t, on, or 1 (case-insensitive); other values are false.
         default: '"false"'
         example: '"true"'
         type: bool

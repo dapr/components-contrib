@@ -134,21 +134,28 @@ func TestDisableInstanceDiscovery(t *testing.T) {
 
 	for _, method := range []string{"ClientCredentials", "ClientCertificate", "WorkloadIdentity", "SPIFFEWorkloadIdentity"} {
 		t.Run(method, func(t *testing.T) {
+			expectedAuthorityHost := "login.microsoftonline.com"
+			if method == "WorkloadIdentity" {
+				expectedAuthorityHost = authorityHost
+			} else {
+				t.Setenv("AZURE_AUTHORITY_HOST", cloud.AzurePublic.ActiveDirectoryAuthorityHost)
+			}
+
 			for _, test := range tests {
 				t.Run(test.name, func(t *testing.T) {
 					var requestHosts []string
-					setCredentialTransport(t, authorityHost, transportFunc(func(req *http.Request) (*http.Response, error) {
+					configuredOptions := setCredentialTransport(t, transportFunc(func(req *http.Request) (*http.Response, error) {
 						requestHosts = append(requestHosts, req.URL.Host)
 						status := http.StatusOK
 						var body string
 						switch {
-						case req.URL.Hostname() != authorityHost:
+						case req.URL.Hostname() != expectedAuthorityHost:
 							status = http.StatusBadRequest
 							body = `{"error":"public_discovery_unavailable"}`
 						case req.Method == http.MethodGet:
 							body = fmt.Sprintf(
 								`{"authorization_endpoint":"https://%[1]s/%[2]s/oauth2/v2.0/authorize","token_endpoint":"https://%[1]s/%[2]s/oauth2/v2.0/token","issuer":"https://%[1]s/%[2]s/v2.0"}`,
-								authorityHost, fakeTenantID)
+								expectedAuthorityHost, fakeTenantID)
 						case req.Method == http.MethodPost:
 							body = `{"access_token":"test-token","expires_in":3600,"token_type":"Bearer"}`
 						default:
@@ -180,7 +187,8 @@ func TestDisableInstanceDiscovery(t *testing.T) {
 					token, err := credential.GetToken(ctx, policy.TokenRequestOptions{
 						Scopes: []string{"https://storage.azure.com/.default"},
 					})
-					if !test.disabled {
+					require.Equal(t, []bool{test.disabled}, configuredOptions())
+					if method == "WorkloadIdentity" && !test.disabled {
 						require.Error(t, err)
 						require.Contains(t, requestHosts, "login.microsoftonline.com")
 						return
@@ -189,7 +197,7 @@ func TestDisableInstanceDiscovery(t *testing.T) {
 					require.Equal(t, "test-token", token.Token)
 					require.NotEmpty(t, requestHosts)
 					for _, host := range requestHosts {
-						require.Equal(t, authorityHost, host)
+						require.Equal(t, expectedAuthorityHost, host)
 					}
 				})
 			}
@@ -197,37 +205,48 @@ func TestDisableInstanceDiscovery(t *testing.T) {
 	}
 }
 
-func setCredentialTransport(t *testing.T, authorityHost string, transport policy.Transporter) {
+func setCredentialTransport(t *testing.T, transport policy.Transporter) func() []bool {
 	t.Helper()
 	originalSecret := newClientSecretCredential
 	originalCertificate := newClientCertificateCredential
 	originalWorkload := newWorkloadIdentityCredential
 	originalAssertion := newClientAssertionCredential
+	var configuredOptions []bool
+	captureOption := func(disabled bool) {
+		configuredOptions = append(configuredOptions, disabled)
+	}
 	t.Cleanup(func() {
 		newClientSecretCredential = originalSecret
 		newClientCertificateCredential = originalCertificate
 		newWorkloadIdentityCredential = originalWorkload
 		newClientAssertionCredential = originalAssertion
 	})
-	privateCloud := cloud.Configuration{ActiveDirectoryAuthorityHost: "https://" + authorityHost + "/"}
 	newClientSecretCredential = func(tenantID, clientID, secret string, options *azidentity.ClientSecretCredentialOptions) (*azidentity.ClientSecretCredential, error) {
 		options.Transport = transport
-		options.Cloud = privateCloud
+		require.Equal(t, "https://login.microsoftonline.com/", options.Cloud.ActiveDirectoryAuthorityHost)
+		captureOption(options.DisableInstanceDiscovery)
 		return originalSecret(tenantID, clientID, secret, options)
 	}
 	newClientCertificateCredential = func(tenantID, clientID string, certs []*x509.Certificate, key crypto.PrivateKey, options *azidentity.ClientCertificateCredentialOptions) (*azidentity.ClientCertificateCredential, error) {
 		options.Transport = transport
-		options.Cloud = privateCloud
+		require.Equal(t, "https://login.microsoftonline.com/", options.Cloud.ActiveDirectoryAuthorityHost)
+		captureOption(options.DisableInstanceDiscovery)
 		return originalCertificate(tenantID, clientID, certs, key, options)
 	}
 	newWorkloadIdentityCredential = func(options *azidentity.WorkloadIdentityCredentialOptions) (*azidentity.WorkloadIdentityCredential, error) {
 		options.Transport = transport
+		captureOption(options.DisableInstanceDiscovery)
 		return originalWorkload(options)
 	}
 	newClientAssertionCredential = func(tenantID, clientID string, assertion func(context.Context) (string, error), options *azidentity.ClientAssertionCredentialOptions) (*azidentity.ClientAssertionCredential, error) {
 		options.Transport = transport
-		options.Cloud = privateCloud
+		require.Equal(t, "https://login.microsoftonline.com/", options.Cloud.ActiveDirectoryAuthorityHost)
+		captureOption(options.DisableInstanceDiscovery)
 		return originalAssertion(tenantID, clientID, assertion, options)
+	}
+
+	return func() []bool {
+		return configuredOptions
 	}
 }
 

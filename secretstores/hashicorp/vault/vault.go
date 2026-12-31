@@ -30,6 +30,7 @@ import (
 	"github.com/hashicorp/vault/api"
 	"golang.org/x/net/http2"
 
+	vaultauth "github.com/dapr/components-contrib/common/authentication/vault"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/secretstores"
 	"github.com/dapr/kit/logger"
@@ -86,11 +87,11 @@ type vaultSecretStore struct {
 
 	logger logger.Logger
 
-	// mu guards client and orders the renewal loop's wg.Go against Close.
-	mu       sync.Mutex
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	wg       sync.WaitGroup
+	// mu protects client and kubernetesAuth access during initialization and shutdown.
+	mu             sync.Mutex
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	kubernetesAuth *vaultauth.KubernetesAuthenticator
 }
 
 type VaultMetadata struct {
@@ -490,8 +491,12 @@ func (v *vaultSecretStore) GetComponentMetadata() (metadataInfo metadata.Metadat
 func (v *vaultSecretStore) Close() error {
 	v.mu.Lock()
 	v.bgCancel()
+	// Snapshot the authenticator under the lock, then close it after unlocking because Close waits for background work.
+	auth := v.kubernetesAuth
 	v.mu.Unlock()
 
-	v.wg.Wait()
+	if auth != nil {
+		auth.Close()
+	}
 	return nil
 }

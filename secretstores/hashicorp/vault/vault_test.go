@@ -1191,17 +1191,18 @@ func TestKubernetesAuthPacesRelogins(t *testing.T) {
 	require.NoError(t, target.Init(t.Context(), secretstores.Metadata{Base: metadata.Base{Properties: properties}}))
 	defer closeAndWaitForWatchers(t, target)
 
+	const expectedReauthInitialInterval = 5 * time.Second
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(loginTimes) >= 2
-	}, reauthInitialInterval+5*time.Second, 50*time.Millisecond, "expected a second login")
+	}, expectedReauthInitialInterval+5*time.Second, 50*time.Millisecond, "expected a second login")
 
 	mu.Lock()
 	defer mu.Unlock()
 	require.GreaterOrEqual(t, len(loginTimes), 2)
 	elapsed := loginTimes[1].Sub(loginTimes[0])
-	assert.GreaterOrEqual(t, elapsed, reauthInitialInterval, "second login happened too soon after the first; renewal loop is not paced")
+	assert.GreaterOrEqual(t, elapsed, expectedReauthInitialInterval, "second login happened too soon after the first; renewal loop is not paced")
 }
 
 func TestKubernetesAuthCloseDuringBlockingInitDoesNotLeakGoroutine(t *testing.T) {

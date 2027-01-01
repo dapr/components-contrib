@@ -50,12 +50,17 @@ import (
 )
 
 const (
-	metadataDecodeBase64 = "decodeBase64"
-	metadataEncodeBase64 = "encodeBase64"
-	metadataFilePath     = "filePath"
-	metadataPresignTTL   = "presignTTL"
-	metadataStorageClass = "storageClass"
-	metadataTags         = "tags"
+	metadataDecodeBase64               = "decodeBase64"
+	metadataEncodeBase64               = "encodeBase64"
+	metadataFilePath                   = "filePath"
+	metadataPresignTTL                 = "presignTTL"
+	metadataStorageClass               = "storageClass"
+	metadataTags                       = "tags"
+	metadataResponseContentDisposition = "responseContentDisposition"
+	metadataResponseContentType        = "responseContentType"
+	metadataResponseCacheControl       = "responseCacheControl"
+	metadataResponseContentEncoding    = "responseContentEncoding"
+	metadataResponseContentLanguage    = "responseContentLanguage"
 
 	metatadataContentType = "Content-Type"
 	metadataKey           = "key"
@@ -302,7 +307,7 @@ func (s *AWSS3) create(ctx context.Context, req *bindings.InvokeRequest) (*bindi
 	}
 	var presignURL string
 	if metadata.PresignTTL != "" {
-		url, presignErr := s.presignObject(ctx, metadata.Bucket, key, metadata.PresignTTL)
+		url, presignErr := s.presignObject(ctx, metadata.Bucket, key, metadata.PresignTTL, req.Metadata)
 		if presignErr != nil {
 			return nil, fmt.Errorf("s3 binding error: %s", presignErr)
 		}
@@ -342,7 +347,7 @@ func (s *AWSS3) presign(ctx context.Context, req *bindings.InvokeRequest) (*bind
 		return nil, fmt.Errorf("s3 binding error: required metadata '%s' missing", metadataPresignTTL)
 	}
 
-	url, err := s.presignObject(ctx, metadata.Bucket, key, metadata.PresignTTL)
+	url, err := s.presignObject(ctx, metadata.Bucket, key, metadata.PresignTTL, req.Metadata)
 	if err != nil {
 		return nil, fmt.Errorf("s3 binding error: %w", err)
 	}
@@ -359,15 +364,33 @@ func (s *AWSS3) presign(ctx context.Context, req *bindings.InvokeRequest) (*bind
 	}, nil
 }
 
-func (s *AWSS3) presignObject(ctx context.Context, bucket, key, ttl string) (string, error) {
+func (s *AWSS3) presignObject(ctx context.Context, bucket, key, ttl string, reqMetadata map[string]string) (string, error) {
 	d, err := time.ParseDuration(ttl)
 	if err != nil {
 		return "", fmt.Errorf("s3 binding error: cannot parse duration %s: %w", ttl, err)
 	}
-	presignResult, err := s.presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+
+	input := &s3.GetObjectInput{
 		Bucket: ptr.Of(bucket),
 		Key:    ptr.Of(key),
-	}, func(po *s3.PresignOptions) { po.Expires = d })
+	}
+	if v := reqMetadata[metadataResponseContentDisposition]; v != "" {
+		input.ResponseContentDisposition = ptr.Of(v)
+	}
+	if v := reqMetadata[metadataResponseContentType]; v != "" {
+		input.ResponseContentType = ptr.Of(v)
+	}
+	if v := reqMetadata[metadataResponseCacheControl]; v != "" {
+		input.ResponseCacheControl = ptr.Of(v)
+	}
+	if v := reqMetadata[metadataResponseContentEncoding]; v != "" {
+		input.ResponseContentEncoding = ptr.Of(v)
+	}
+	if v := reqMetadata[metadataResponseContentLanguage]; v != "" {
+		input.ResponseContentLanguage = ptr.Of(v)
+	}
+
+	presignResult, err := s.presigner.PresignGetObject(ctx, input, func(po *s3.PresignOptions) { po.Expires = d })
 	if err != nil {
 		return "", fmt.Errorf("s3 binding error: failed to presign URL: %w", err)
 	}

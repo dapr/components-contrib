@@ -55,6 +55,79 @@ func TestKubernetesAuthenticatorLoginFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), "couldn't log in to vault using kubernetes auth")
 }
 
+func TestKubernetesAuthenticatorLoginAfterCloseReturnsError(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("token"), 0o600))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeVaultAuthResponse(t, w, "vault-token", 3600, false)
+	}))
+	defer srv.Close()
+
+	auth := NewKubernetesAuthenticator(t.Context(), KubernetesAuthOptions{
+		Client:                  newVaultTestClient(t, srv.URL),
+		Role:                    "my-role",
+		ServiceAccountTokenPath: tokenPath,
+		Logger:                  logger.NewLogger("test"),
+	})
+	defer auth.Close()
+
+	auth.Close()
+	err := auth.Login(t.Context())
+
+	require.EqualError(t, err, "hashicorp vault: secret store closed")
+}
+
+func TestKubernetesAuthenticatorLoginReturnsTokenFileError(t *testing.T) {
+	auth := NewKubernetesAuthenticator(t.Context(), KubernetesAuthOptions{
+		Role:                    "my-role",
+		Logger:                  logger.NewLogger("test"),
+		ServiceAccountTokenPath: filepath.Join(t.TempDir(), "missing"),
+	})
+	defer auth.Close()
+
+	err := auth.Login(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not read service account token file")
+}
+
+func TestKubernetesAuthenticatorLoginReturnsEmptyRoleError(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("token"), 0o600))
+
+	auth := NewKubernetesAuthenticator(t.Context(), KubernetesAuthOptions{
+		Role:                    "",
+		Logger:                  logger.NewLogger("test"),
+		ServiceAccountTokenPath: tokenPath,
+	})
+	defer auth.Close()
+
+	err := auth.Login(t.Context())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "couldn't build kubernetes auth")
+}
+
+func TestKubernetesAuthenticatorCancelsDuringReloginWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	auth := NewKubernetesAuthenticator(ctx, KubernetesAuthOptions{
+		Client: newVaultTestClient(t, "http://127.0.0.1"),
+		Logger: logger.NewLogger("test"),
+	})
+	defer auth.Close()
+
+	// The empty client token makes the watcher exit immediately. The zero lease
+	// duration sets a re-authentication delay, which context cancellation should interrupt.
+	start := time.Now()
+	auth.renewalLoop(&api.Secret{Auth: &api.SecretAuth{}})
+
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	elapsed := time.Since(start)
+	assert.Less(t, elapsed, time.Second, "renewal loop should stop after context cancellation")
+}
+
 func TestKubernetesAuthenticatorUsesCustomAuthMountPath(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(tokenPath, []byte("token"), 0o600))

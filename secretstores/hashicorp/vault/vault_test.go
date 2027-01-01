@@ -1154,7 +1154,7 @@ func TestGetSecretBeforeInitReturnsError(t *testing.T) {
 }
 
 // A zero-TTL non-renewable token makes the watcher return immediately.
-func TestKubernetesAuthPacesRelogins(t *testing.T) {
+func TestKubernetesAuthPacesReauthentication(t *testing.T) {
 	tokenFile, cleanup := createTempFileWithContent(t, "test-jwt")
 	defer cleanup()
 
@@ -1348,7 +1348,7 @@ func TestKubernetesAuthCloseDoesNotBlockOnInFlightRenewal(t *testing.T) {
 	waitForLifetimeWatchers(t)
 }
 
-func TestKubernetesAuthReloginsBeforeShortLeaseExpires(t *testing.T) {
+func TestKubernetesAuthReauthenticatesBeforeShortLeaseExpires(t *testing.T) {
 	tokenFile, cleanup := createTempFileWithContent(t, "test-jwt")
 	defer cleanup()
 

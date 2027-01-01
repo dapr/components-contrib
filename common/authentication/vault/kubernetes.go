@@ -149,8 +149,8 @@ func (a *KubernetesAuthenticator) renewalLoop(secret *api.Secret) {
 		}
 
 		// Without a pause, a role issuing non-renewable or zero-TTL tokens
-		// turns this into a tight login loop.
-		if wait := reloginFloor(secret) - time.Since(cycleStart); wait > 0 {
+		// turns this into a tight re-authentication loop.
+		if wait := reauthFloor(secret) - time.Since(cycleStart); wait > 0 {
 			select {
 			case <-a.ctx.Done():
 				return
@@ -165,9 +165,9 @@ func (a *KubernetesAuthenticator) renewalLoop(secret *api.Secret) {
 	}
 }
 
-// reloginFloor never exceeds half the lease, so a short-lived token is
+// reauthFloor never exceeds half the lease, so a short-lived token is
 // replaced before it expires.
-func reloginFloor(secret *api.Secret) time.Duration {
+func reauthFloor(secret *api.Secret) time.Duration {
 	if secret == nil || secret.Auth == nil || secret.Auth.LeaseDuration <= 0 {
 		return reauthInitialInterval
 	}

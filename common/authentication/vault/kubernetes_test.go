@@ -109,7 +109,7 @@ func TestKubernetesAuthenticatorLoginReturnsEmptyRoleError(t *testing.T) {
 	assert.Contains(t, err.Error(), "couldn't build kubernetes auth")
 }
 
-func TestKubernetesAuthenticatorCancelsDuringReloginWait(t *testing.T) {
+func TestKubernetesAuthenticatorCancelsDuringReauthDelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	auth := NewKubernetesAuthenticator(ctx, KubernetesAuthOptions{
@@ -192,7 +192,7 @@ func TestKubernetesAuthenticatorRetriesReauthentication(t *testing.T) {
 	assert.Equal(t, 2, loginCount)
 }
 
-func TestReloginFloor(t *testing.T) {
+func TestReauthFloor(t *testing.T) {
 	tests := []struct {
 		name          string
 		secret        *api.Secret
@@ -206,7 +206,7 @@ func TestReloginFloor(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expectedFloor, reloginFloor(tt.secret))
+			assert.Equal(t, tt.expectedFloor, reauthFloor(tt.secret))
 		})
 	}
 }

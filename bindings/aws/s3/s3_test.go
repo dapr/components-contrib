@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -460,6 +461,170 @@ func TestForcePathStylePresignURL(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, presigned.URL, "/"+bucket+"/"+key)
 		require.Equal(t, "https://s3."+region+".amazonaws.com/"+bucket+"/"+key, presigned.URL[:len("https://s3."+region+".amazonaws.com/"+bucket+"/"+key)])
+	})
+}
+
+func TestPresignResponseMetadata(t *testing.T) {
+	srv := fakeS3Server(t)
+	defer srv.Close()
+	s := newTestAWSS3(t, srv.URL)
+
+	t.Run("all response metadata keys set", func(t *testing.T) {
+		resp, err := s.presign(t.Context(), &bindings.InvokeRequest{
+			Metadata: map[string]string{
+				"key":                        "report.pdf",
+				"presignTTL":                 "15m",
+				"responseContentDisposition": `attachment; filename="report.pdf"`,
+				"responseContentType":        "application/pdf",
+				"responseCacheControl":       "max-age=3600",
+				"responseContentEncoding":    "gzip",
+				"responseContentLanguage":    "en-US",
+			},
+		})
+		require.NoError(t, err)
+
+		var pr presignResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &pr))
+		require.NotEmpty(t, pr.PresignURL)
+
+		parsed, err := url.Parse(pr.PresignURL)
+		require.NoError(t, err)
+		q := parsed.Query()
+		assert.Equal(t, `attachment; filename="report.pdf"`, q.Get("response-content-disposition"))
+		assert.Equal(t, "application/pdf", q.Get("response-content-type"))
+		assert.Equal(t, "max-age=3600", q.Get("response-cache-control"))
+		assert.Equal(t, "gzip", q.Get("response-content-encoding"))
+		assert.Equal(t, "en-US", q.Get("response-content-language"))
+	})
+
+	t.Run("partial response metadata keys set", func(t *testing.T) {
+		resp, err := s.presign(t.Context(), &bindings.InvokeRequest{
+			Metadata: map[string]string{
+				"key":                        "report.pdf",
+				"presignTTL":                 "15m",
+				"responseContentDisposition": "inline",
+				"responseContentType":        "text/plain",
+			},
+		})
+		require.NoError(t, err)
+
+		var pr presignResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &pr))
+
+		parsed, err := url.Parse(pr.PresignURL)
+		require.NoError(t, err)
+		q := parsed.Query()
+		assert.Equal(t, "inline", q.Get("response-content-disposition"))
+		assert.Equal(t, "text/plain", q.Get("response-content-type"))
+		assert.False(t, q.Has("response-cache-control"))
+		assert.False(t, q.Has("response-content-encoding"))
+		assert.False(t, q.Has("response-content-language"))
+	})
+
+	t.Run("empty response metadata keys are omitted", func(t *testing.T) {
+		resp, err := s.presign(t.Context(), &bindings.InvokeRequest{
+			Metadata: map[string]string{
+				"key":                        "report.pdf",
+				"presignTTL":                 "15m",
+				"responseContentDisposition": "",
+				"responseContentType":        "",
+				"responseCacheControl":       "",
+				"responseContentEncoding":    "",
+				"responseContentLanguage":    "",
+			},
+		})
+		require.NoError(t, err)
+
+		var pr presignResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &pr))
+
+		parsed, err := url.Parse(pr.PresignURL)
+		require.NoError(t, err)
+		q := parsed.Query()
+		assert.False(t, q.Has("response-content-disposition"))
+		assert.False(t, q.Has("response-content-type"))
+		assert.False(t, q.Has("response-cache-control"))
+		assert.False(t, q.Has("response-content-encoding"))
+		assert.False(t, q.Has("response-content-language"))
+	})
+}
+
+func TestCreatePresignResponseMetadata(t *testing.T) {
+	srv := fakeS3Server(t)
+	defer srv.Close()
+	s := newTestAWSS3(t, srv.URL)
+
+	t.Run("create with presignTTL sets response metadata on presigned URL", func(t *testing.T) {
+		resp, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data: []byte("hello world"),
+			Metadata: map[string]string{
+				"key":                        "report.pdf",
+				"presignTTL":                 "15m",
+				"responseContentDisposition": `attachment; filename="report.pdf"`,
+				"responseContentType":        "application/pdf",
+				"responseCacheControl":       "no-cache",
+				"responseContentEncoding":    "br",
+				"responseContentLanguage":    "fr-FR",
+			},
+		})
+		require.NoError(t, err)
+
+		var cr createResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &cr))
+		require.NotEmpty(t, cr.PresignURL)
+
+		parsed, err := url.Parse(cr.PresignURL)
+		require.NoError(t, err)
+		q := parsed.Query()
+		assert.Equal(t, `attachment; filename="report.pdf"`, q.Get("response-content-disposition"))
+		assert.Equal(t, "application/pdf", q.Get("response-content-type"))
+		assert.Equal(t, "no-cache", q.Get("response-cache-control"))
+		assert.Equal(t, "br", q.Get("response-content-encoding"))
+		assert.Equal(t, "fr-FR", q.Get("response-content-language"))
+	})
+
+	t.Run("create with presignTTL and empty response metadata omits query params", func(t *testing.T) {
+		resp, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data: []byte("hello world"),
+			Metadata: map[string]string{
+				"key":                        "plain.txt",
+				"presignTTL":                 "15m",
+				"responseContentDisposition": "",
+				"responseContentType":        "",
+				"responseCacheControl":       "",
+				"responseContentEncoding":    "",
+				"responseContentLanguage":    "",
+			},
+		})
+		require.NoError(t, err)
+
+		var cr createResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &cr))
+		require.NotEmpty(t, cr.PresignURL)
+
+		parsed, err := url.Parse(cr.PresignURL)
+		require.NoError(t, err)
+		q := parsed.Query()
+		assert.False(t, q.Has("response-content-disposition"))
+		assert.False(t, q.Has("response-content-type"))
+		assert.False(t, q.Has("response-cache-control"))
+		assert.False(t, q.Has("response-content-encoding"))
+		assert.False(t, q.Has("response-content-language"))
+	})
+
+	t.Run("create without presignTTL returns empty presignURL", func(t *testing.T) {
+		resp, err := s.create(t.Context(), &bindings.InvokeRequest{
+			Data: []byte("hello world"),
+			Metadata: map[string]string{
+				"key":                        "no-presign.txt",
+				"responseContentDisposition": "inline",
+			},
+		})
+		require.NoError(t, err)
+
+		var cr createResponse
+		require.NoError(t, json.Unmarshal(resp.Data, &cr))
+		assert.Empty(t, cr.PresignURL)
 	})
 }
 

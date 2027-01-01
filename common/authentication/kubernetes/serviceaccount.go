@@ -21,7 +21,7 @@ import (
 
 // DefaultServiceAccountTokenPath is the default path where Kubernetes mounts
 // a Pod's ServiceAccount token.
-const DefaultServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+const DefaultServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: standard Kubernetes ServiceAccount token mount path, not a credential
 
 // ReadServiceAccountToken reads a Kubernetes ServiceAccount token from a file,
 // trims surrounding whitespace, and returns an error if the content is empty.
@@ -32,14 +32,14 @@ func ReadServiceAccountToken(path string) ([]byte, error) {
 		path = DefaultServiceAccountTokenPath
 	}
 
-	token, err := os.ReadFile(path)
+	token, err := os.ReadFile(path) //nolint:gosec // G304: the ServiceAccount token path is intentionally component-configurable.
 	if err != nil {
-		return nil, fmt.Errorf("couldn't read service account token from %s: %w", path, err)
+		return nil, fmt.Errorf("could not read service account token file %q: %w", path, err)
 	}
 
 	token = bytes.TrimSpace(token)
 	if len(token) == 0 {
-		return nil, fmt.Errorf("service account token at %s is empty", path)
+		return nil, fmt.Errorf("service account token file %q is empty", path)
 	}
 
 	return token, nil

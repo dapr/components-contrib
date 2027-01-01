@@ -100,8 +100,11 @@ func TestKubernetesAuthenticatorRetriesReauthentication(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	client := newVaultTestClient(t, srv.URL)
+	// Disable SDK retries so this test exercises the authenticator's retry loop.
+	client.SetMaxRetries(0)
 	auth := NewKubernetesAuthenticator(t.Context(), KubernetesAuthOptions{
-		Client:                  newVaultTestClient(t, srv.URL),
+		Client:                  client,
 		Role:                    "my-role",
 		ServiceAccountTokenPath: tokenPath,
 		Logger:                  logger.NewLogger("test"),

@@ -491,7 +491,8 @@ func (v *vaultSecretStore) GetComponentMetadata() (metadataInfo metadata.Metadat
 func (v *vaultSecretStore) Close() error {
 	v.mu.Lock()
 	v.bgCancel()
-	// Snapshot the authenticator under the lock, then close it after unlocking because Close waits for background work.
+	// Snapshot the authenticator under the lock, then close it after unlocking because
+	// authenticator.Close waits for the renewal loop to stop.
 	auth := v.kubernetesAuth
 	v.mu.Unlock()
 

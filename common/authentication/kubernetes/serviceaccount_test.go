@@ -47,7 +47,7 @@ func TestReadServiceAccountToken(t *testing.T) {
 		_, err := ReadServiceAccountToken(filepath.Join(t.TempDir(), "missing"))
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "couldn't read service account token")
+		assert.Contains(t, err.Error(), "could not read service account token")
 	})
 
 	t.Run("does not treat a whitespace path as the default", func(t *testing.T) {

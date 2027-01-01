@@ -94,7 +94,11 @@ func (a *KubernetesAuthenticator) Login(ctx context.Context) error {
 
 // Close stops renewal and waits for any in-flight renewal goroutine.
 func (a *KubernetesAuthenticator) Close() {
+	// Synchronize cancellation with Login's goroutine registration.
+	a.mu.Lock()
 	a.cancel()
+	a.mu.Unlock()
+	// Do not hold the mutex while waiting for background work to stop.
 	a.wg.Wait()
 }
 
@@ -136,7 +140,7 @@ func (a *KubernetesAuthenticator) renewalLoop(secret *api.Secret) {
 			// An in-flight renew-self can't be canceled, so Close doesn't wait
 			// for Start; it returns on its own after Stop.
 			go watcher.Start()
-			a.watchOnce(watcher)
+			a.watchRenewal(watcher)
 			watcher.Stop()
 		}
 
@@ -170,8 +174,8 @@ func reloginFloor(secret *api.Secret) time.Duration {
 	return min(reauthInitialInterval, time.Duration(secret.Auth.LeaseDuration)*time.Second/2)
 }
 
-// watchOnce waits for Vault renewal events or shutdown.
-func (a *KubernetesAuthenticator) watchOnce(watcher *api.LifetimeWatcher) {
+// watchRenewal waits for Vault renewal events or shutdown.
+func (a *KubernetesAuthenticator) watchRenewal(watcher *api.LifetimeWatcher) {
 	for {
 		select {
 		case <-a.ctx.Done():

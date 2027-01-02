@@ -30,6 +30,7 @@ import (
 	"github.com/hashicorp/vault/api"
 	"golang.org/x/net/http2"
 
+	vaultauth "github.com/dapr/components-contrib/common/authentication/vault"
 	"github.com/dapr/components-contrib/metadata"
 	"github.com/dapr/components-contrib/secretstores"
 	"github.com/dapr/kit/logger"
@@ -79,18 +80,18 @@ var ErrNotFound = errors.New("secret key or version not exist")
 
 // vaultSecretStore is a secret store implementation for HashiCorp Vault.
 type vaultSecretStore struct {
-	client          *api.Client
 	vaultKVPrefix   string
 	vaultEnginePath string
 	vaultValueType  valueType
 
 	logger logger.Logger
 
-	// mu guards client and orders the renewal loop's wg.Go against Close.
-	mu       sync.Mutex
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	wg       sync.WaitGroup
+	// mu guards access to client and kubernetesAuth.
+	mu             sync.Mutex
+	client         *api.Client
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	kubernetesAuth *vaultauth.KubernetesAuthenticator
 }
 
 type VaultMetadata struct {
@@ -490,8 +491,13 @@ func (v *vaultSecretStore) GetComponentMetadata() (metadataInfo metadata.Metadat
 func (v *vaultSecretStore) Close() error {
 	v.mu.Lock()
 	v.bgCancel()
+	// Snapshot the authenticator under the lock, then close it after unlocking because
+	// authenticator.Close waits for the renewal loop to stop.
+	auth := v.kubernetesAuth
 	v.mu.Unlock()
 
-	v.wg.Wait()
+	if auth != nil {
+		auth.Close()
+	}
 	return nil
 }

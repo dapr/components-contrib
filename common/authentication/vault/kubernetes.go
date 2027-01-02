@@ -54,7 +54,9 @@ type KubernetesAuthenticator struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
-	mu        sync.Mutex
+
+	// mu synchronizes Login's cancellation check and goroutine registration with Close cancellation.
+	mu sync.Mutex
 }
 
 // NewKubernetesAuthenticator creates a Vault Kubernetes authenticator. The
@@ -82,6 +84,7 @@ func (a *KubernetesAuthenticator) Login(ctx context.Context) error {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Do not start the renewal loop if Close already canceled the authenticator.
 	if a.ctx.Err() != nil {
 		return errors.New("hashicorp vault: secret store closed")
 	}
@@ -94,11 +97,10 @@ func (a *KubernetesAuthenticator) Login(ctx context.Context) error {
 
 // Close stops renewal and waits for any in-flight renewal goroutine.
 func (a *KubernetesAuthenticator) Close() {
-	// Synchronize cancellation with Login's goroutine registration.
 	a.mu.Lock()
 	a.cancel()
 	a.mu.Unlock()
-	// Do not hold the mutex while waiting for background work to stop.
+	// Wait outside the mutex; shutdown may block until the renewal loop stops.
 	a.wg.Wait()
 }
 

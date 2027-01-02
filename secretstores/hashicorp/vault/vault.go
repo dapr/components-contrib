@@ -80,15 +80,15 @@ var ErrNotFound = errors.New("secret key or version not exist")
 
 // vaultSecretStore is a secret store implementation for HashiCorp Vault.
 type vaultSecretStore struct {
-	client          *api.Client
 	vaultKVPrefix   string
 	vaultEnginePath string
 	vaultValueType  valueType
 
 	logger logger.Logger
 
-	// mu protects client and kubernetesAuth access during initialization and shutdown.
+	// mu guards access to client and kubernetesAuth.
 	mu             sync.Mutex
+	client         *api.Client
 	bgCtx          context.Context
 	bgCancel       context.CancelFunc
 	kubernetesAuth *vaultauth.KubernetesAuthenticator
